@@ -7,6 +7,23 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// A link note elsewhere in the library that points into a page of this
+/// book — the raw material of the clone painted on the destination page.
+/// Derived, never stored twice: when the source note dies, so does this.
+#[derive(Clone, Debug)]
+pub struct IncomingExt {
+    pub src_note_id: String,
+    pub src_book_fp: String,
+    pub src_book_title: String,
+    /// the page the source note lives on — what the clone shows and
+    /// returns to
+    pub from_page: u32,
+    /// the page here that receives the pointer
+    pub to_page: u32,
+    /// the excerpt, when the link was born from selected words
+    pub quote: String,
+}
+
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
@@ -91,6 +108,18 @@ impl Store {
                 created_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_links_src ON links(src_id);
+
+            -- where a clone of a link note sits on the destination page it
+            -- appears on: (the source note, the destination book's stable
+            -- fingerprint, the destination page) → the dragged card slot
+            CREATE TABLE IF NOT EXISTS ext_slots (
+                src_note_id TEXT NOT NULL,
+                book_fp     TEXT NOT NULL,
+                page        INTEGER NOT NULL,
+                x           REAL NOT NULL,
+                y           REAL NOT NULL,
+                PRIMARY KEY (src_note_id, book_fp, page)
+            );
 
             CREATE TABLE IF NOT EXISTS flags (
                 id         TEXT PRIMARY KEY,
@@ -366,6 +395,92 @@ impl Store {
 
     pub fn delete_annotation(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM annotations WHERE id=?1", params![id])?;
+        // the clone slots of a deleted link note would only point at ghosts
+        self.conn
+            .execute("DELETE FROM ext_slots WHERE src_note_id=?1", params![id])?;
+        Ok(())
+    }
+
+    // -- external-page links --------------------------------------------------
+
+    /// One link note (anywhere in the library) that points INTO the book
+    /// with this fingerprint. These drive the clones painted on the
+    /// destination pages — derived, never stored twice.
+    pub fn incoming_ext_links(&self, fingerprint: &str) -> Result<Vec<IncomingExt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.page, a.anchor, b.fingerprint, COALESCE(b.title, '')
+             FROM annotations a JOIN books b ON b.id = a.book_id
+             WHERE a.kind IN ('extpostit', 'exttextpin')",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (src_note_id, from_page_i, anchor_raw, src_book_fp, src_book_title) = row?;
+            let from_page = from_page_i.max(0) as u32;
+            let Ok(anchor) = serde_json::from_str::<crate::model::Anchor>(&anchor_raw) else {
+                continue;
+            };
+            let Some(crate::model::LinkTarget::Page { book: fp, page: to_page }) =
+                anchor.ext_target()
+            else {
+                continue;
+            };
+            if fp != fingerprint || *to_page == from_page {
+                continue; // pointing elsewhere, or at its own page
+            }
+            let quote = match &anchor {
+                crate::model::Anchor::ExtTextPin { span, .. } => span.quote.clone(),
+                _ => String::new(),
+            };
+            out.push(IncomingExt {
+                src_note_id,
+                src_book_fp,
+                src_book_title,
+                from_page,
+                to_page: *to_page,
+                quote,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Where a clone was dragged on a destination page (missing = first
+    /// visit: it stacks in a corner).
+    pub fn ext_slot(&self, src_note_id: &str, book_fp: &str, page: u32) -> Result<Option<[f32; 2]>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT x, y FROM ext_slots WHERE src_note_id=?1 AND book_fp=?2 AND page=?3",
+                params![src_note_id, book_fp, page],
+                |r| Ok([r.get::<_, f64>(0)? as f32, r.get::<_, f64>(1)? as f32]),
+            )
+            .optional()?)
+    }
+
+    /// Remember a clone's dragged position on a destination page.
+    pub fn set_ext_slot(
+        &self,
+        src_note_id: &str,
+        book_fp: &str,
+        page: u32,
+        x: f32,
+        y: f32,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO ext_slots (src_note_id, book_fp, page, x, y)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (src_note_id, book_fp, page)
+             DO UPDATE SET x=excluded.x, y=excluded.y",
+            params![src_note_id, book_fp, page, x as f64, y as f64],
+        )?;
         Ok(())
     }
 
@@ -584,7 +699,7 @@ mod flag_store_tests {
 mod last_page_tests {
     use super::*;
 
-    fn temp_store() -> (Store, i64) {
+    pub(super) fn temp_store() -> (Store, i64) {
         let dir = std::env::temp_dir().join(format!(
             "marginal-page-test-{}-{:?}",
             std::process::id(),
@@ -616,5 +731,201 @@ mod last_page_tests {
         assert_eq!(store.last_page(book).unwrap(), Some(1));
         // a book the store has never seen: nothing to remember
         assert_eq!(store.last_page(99).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod ext_note_tests {
+    use super::*;
+
+    /// An external-page note persists end to end: insert with the new
+    /// anchor kinds, read back identical (the anchor column is the serde
+    /// JSON form), and its kind label is stored for the strip's filters.
+    #[test]
+    fn ext_notes_round_trip_through_the_store() {
+        let (store, book) = super::last_page_tests::temp_store();
+        let now = 12_345;
+        let target = crate::model::LinkTarget::Page { book: "other-fp".into(), page: 9 };
+        let span = crate::model::TextSpan {
+            start: 3,
+            end: 30,
+            lines: vec![[0.2, 0.3, 0.8, 0.36]],
+            quote: "the passage that pointed somewhere".into(),
+        };
+        let anns = [
+            crate::model::Annotation {
+                id: "ext-1".into(),
+                page: 2,
+                anchor: crate::model::Anchor::ExtPostIt {
+                    target: target.clone(),
+                    x: 0.4,
+                    y: 0.5,
+                    card: None,
+                    card_s: None,
+                    size: None,
+                },
+                body: "see the map".into(),
+                color: "yellow".into(),
+                created_at: now,
+                updated_at: now,
+            },
+            crate::model::Annotation {
+                id: "ext-2".into(),
+                page: 2,
+                anchor: crate::model::Anchor::ExtTextPin {
+                    target,
+                    span,
+                    card: None,
+                    card_s: None,
+                    size: None,
+                },
+                body: String::new(),
+                color: "yellow".into(),
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+        for a in &anns {
+            store.insert_annotation(book, a).unwrap();
+        }
+        let back = store.annotations_for_book(book).unwrap();
+        for a in &anns {
+            let found = back.iter().find(|b| b.id == a.id).expect("ext note survived");
+            assert_eq!(found.anchor, a.anchor);
+            assert_eq!(found.body, a.body);
+        }
+    }
+}
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+
+    fn two_books() -> Store {
+        let dir = std::env::temp_dir().join(format!(
+            "marginal-clone-test-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO books (id, fingerprint, path, title, format, size_bytes, mtime)
+                 VALUES (1, 'fp-a', '/a', 'Book A', 'pdf', 0, 0)",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO books (id, fingerprint, path, title, format, size_bytes, mtime)
+                 VALUES (2, 'fp-b', '/b', 'Book B', 'pdf', 0, 0)",
+                [],
+            )
+            .unwrap();
+        store
+    }
+
+    fn insert_ext(store: &Store, id: &str, book_id: i64, page: u32, target: crate::model::LinkTarget) {
+        let anchor = crate::model::Anchor::ExtPostIt {
+            target,
+            x: 0.5,
+            y: 0.5,
+            card: None,
+            card_s: None,
+            size: None,
+        };
+        let t = serde_json::to_string(&anchor).unwrap();
+        let kind = anchor.kind();
+        store
+            .conn
+            .execute(
+                "INSERT INTO annotations (id, book_id, page, kind, anchor, body, color, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, '', 'blue', 0, 0)",
+                params![id, book_id, page as i64, kind, t],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn incoming_ext_links_find_the_destination_book() {
+        let store = two_books();
+        // a note on book A pointing at page 9 of book B
+        insert_ext(
+            &store,
+            "n1",
+            1,
+            3,
+            crate::model::LinkTarget::Page { book: "fp-b".into(), page: 9 },
+        );
+        // a self-pointer inside book A (page 3 → page 3) must not count
+        insert_ext(
+            &store,
+            "n2",
+            1,
+            3,
+            crate::model::LinkTarget::Page { book: "fp-a".into(), page: 3 },
+        );
+        // an internal pointer from book A p.2 → book B p.4
+        insert_ext(
+            &store,
+            "n3",
+            1,
+            2,
+            crate::model::LinkTarget::Page { book: "fp-b".into(), page: 4 },
+        );
+
+        let incoming_b = store.incoming_ext_links("fp-b").unwrap();
+        assert_eq!(incoming_b.len(), 2, "B receives both pointers");
+        let n1 = incoming_b.iter().find(|r| r.src_note_id == "n1").unwrap();
+        assert_eq!(n1.from_page, 3);
+        assert_eq!(n1.to_page, 9);
+        assert_eq!(n1.src_book_title, "Book A");
+        assert!(incoming_b
+            .iter()
+            .all(|r| r.src_note_id != "n2"), "self-pointer excluded");
+
+        let incoming_a = store.incoming_ext_links("fp-a").unwrap();
+        assert!(incoming_a.is_empty(), "A receives nothing");
+        assert!(store.incoming_ext_links("fp-ghost").unwrap().is_empty());
+    }
+
+    #[test]
+    fn clone_slots_round_trip_per_destination() {
+        let store = two_books();
+        assert_eq!(store.ext_slot("n1", "fp-b", 9).unwrap(), None);
+        store.set_ext_slot("n1", "fp-b", 9, 0.3, 0.4).unwrap();
+        assert_eq!(
+            store.ext_slot("n1", "fp-b", 9).unwrap(),
+            Some([0.3, 0.4])
+        );
+        // the same note gets independent slots per destination page
+        assert_eq!(store.ext_slot("n1", "fp-b", 10).unwrap(), None);
+        store.set_ext_slot("n1", "fp-b", 10, 0.1, 0.1).unwrap();
+        assert_eq!(store.ext_slot("n1", "fp-b", 9).unwrap(), Some([0.3, 0.4]));
+        // and re-dragging overwrites
+        store.set_ext_slot("n1", "fp-b", 9, 0.7, 0.2).unwrap();
+        assert_eq!(store.ext_slot("n1", "fp-b", 9).unwrap(), Some([0.7, 0.2]));
+    }
+
+    #[test]
+    fn deleting_a_note_forgets_its_clone_slots() {
+        let store = two_books();
+        insert_ext(
+            &store,
+            "n1",
+            1,
+            3,
+            crate::model::LinkTarget::Page { book: "fp-b".into(), page: 9 },
+        );
+        store.set_ext_slot("n1", "fp-b", 9, 0.5, 0.5).unwrap();
+        store.delete_annotation("n1").unwrap();
+        assert_eq!(
+            store.ext_slot("n1", "fp-b", 9).unwrap(),
+            None,
+            "a deleted source leaves no ghost slot"
+        );
     }
 }

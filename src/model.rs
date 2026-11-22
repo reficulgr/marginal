@@ -177,6 +177,34 @@ pub enum Anchor {
     /// Marginalia married to running text: hangs beside the line holding
     /// the span's last word, snapped — the margin dot is not draggable.
     TextMargin { span: TextSpan },
+    /// Sticky note wired to a place elsewhere in the library: its red pin
+    /// sits wherever it likes, the card shows the target page (thumbnail,
+    /// label, caption) and clicking the card jumps there.
+    ExtPostIt {
+        target: LinkTarget,
+        /// pin position, normalized to the page (0..1) — draggable
+        x: f32,
+        y: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_s: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<[f32; 2]>,
+    },
+    /// Sticky note born from selected words and wired to another page: the
+    /// pin hovers the span's middle and is not draggable; the card carries
+    /// the passage's typewriter slip plus the target's thumbnail and label.
+    ExtTextPin {
+        target: LinkTarget,
+        span: TextSpan,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_s: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<[f32; 2]>,
+    },
 }
 
 impl Anchor {
@@ -187,9 +215,18 @@ impl Anchor {
             Anchor::Margin { .. } => "margin",
             Anchor::TextPin { .. } => "textpin",
             Anchor::TextMargin { .. } => "textmargin",
+            Anchor::ExtPostIt { .. } => "extpostit",
+            Anchor::ExtTextPin { .. } => "exttextpin",
         }
     }
 
+    /// The jump target of an external-page note, if it is one.
+    pub fn ext_target(&self) -> Option<&LinkTarget> {
+        match self {
+            Anchor::ExtPostIt { target, .. } | Anchor::ExtTextPin { target, .. } => Some(target),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -342,6 +379,61 @@ mod link_target_json_tests {
         assert_eq!(json, r#"{"t":"annotation","v":"abc"}"#);
         let json = serde_json::to_string(&LinkTarget::Page { book: "fp".into(), page: 3 }).unwrap();
         assert_eq!(json, r#"{"t":"page","v":{"book":"fp","page":3}}"#);
+    }
+}
+
+#[cfg(test)]
+mod ext_anchor_tests {
+    use super::*;
+
+    /// External-page notes: both flavors round trip through the anchor
+    /// JSON (the store's on-disk form), keep their kind labels distinct,
+    /// and answer their target.
+    #[test]
+    fn ext_anchors_round_trip_and_name_their_target() {
+        let target = LinkTarget::Page { book: "some-fp".into(), page: 7 };
+        let span = TextSpan {
+            start: 5,
+            end: 40,
+            lines: vec![[0.2, 0.3, 0.8, 0.34]],
+            quote: "a link is a promise".into(),
+        };
+        for anchor in [
+            Anchor::ExtPostIt { target: target.clone(), x: 0.3, y: 0.6, card: None, card_s: None, size: None },
+            Anchor::ExtTextPin { target: target.clone(), span: span.clone(), card: None, card_s: None, size: None },
+        ] {
+            let json = serde_json::to_string(&anchor).expect("serialize Anchor");
+            let back: Anchor = serde_json::from_str(&json).expect("deserialize Anchor");
+            assert_eq!(back, anchor);
+            assert!(Anchor::PostIt { x: 0.1, y: 0.1, card: None, card_s: None, size: None }.ext_target().is_none());
+            assert_eq!(back.ext_target(), Some(&target));
+        }
+    }
+
+    #[test]
+    fn ext_kinds_are_labeled_for_the_store() {
+        let target = LinkTarget::Page { book: "fp".into(), page: 1 };
+        let span = TextSpan { start: 0, end: 1, lines: vec![], quote: String::new() };
+        assert_eq!(
+            Anchor::ExtPostIt { target: target.clone(), x: 0.0, y: 0.0, card: None, card_s: None, size: None }.kind(),
+            "extpostit"
+        );
+        assert_eq!(
+            Anchor::ExtTextPin { target, span, card: None, card_s: None, size: None }.kind(),
+            "exttextpin"
+        );
+        // the text-born link pin still hangs on the span's middle
+        let span2 = TextSpan { start: 0, end: 4, lines: vec![[0.2, 0.3, 0.8, 0.4]], quote: "q".into() };
+        let anchor = Anchor::ExtTextPin {
+            target: LinkTarget::Page { book: "x".into(), page: 2 },
+            span: span2.clone(),
+            card: None, card_s: None, size: None,
+        };
+        if let Anchor::ExtTextPin { span: s, .. } = &anchor {
+            assert_eq!(s.pin(), span2.pin());
+        } else {
+            panic!("variant changed shape");
+        }
     }
 }
 

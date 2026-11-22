@@ -186,6 +186,42 @@ pub fn spawn_render_worker(
     (job_tx, done_rx)
 }
 
+/// The answer to a one-off thumbnail render for a foreign book.
+pub struct ThumbOut {
+    pub fingerprint: String,
+    pub page: u32,
+    pub quality: u32,
+    pub img: Option<PageImage>,
+}
+
+/// Render ONE page of a possibly-different book on its own short-lived
+/// thread. The main render worker owns its book's document handle for its
+/// whole life, so foreign pages cannot ride it — and a thumbnail is a
+/// single shot, worth a throwaway thread. Always answers, success or not:
+/// the reader shows a placeholder and offers retrial.
+pub fn spawn_thumb_worker(
+    path: PathBuf,
+    fingerprint: String,
+    page: u32,
+    quality: u32,
+) -> std::sync::mpsc::Receiver<ThumbOut> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("marginal-thumb".into())
+        .spawn(move || {
+            let img = OpenDoc::open(&path)
+                .ok()
+                .and_then(|d| d.render(page.saturating_sub(1), quality).ok());
+            let _ = tx.send(ThumbOut {
+                fingerprint,
+                page,
+                quality,
+                img,
+            });
+        });
+    rx
+}
+
 fn candidate_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(p) = std::env::var("MARGINAL_PDFIUM_LIB")
