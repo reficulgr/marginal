@@ -50,9 +50,35 @@ impl OpenDoc {
     }
 }
 
-pub struct RenderJob {
-    pub page: u32, // 1-based
-    pub quality: u32,
+/// One line of the page's text layer, in reading order.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // start/end document the span; the desk paints quads
+pub struct TextLine {
+    /// normalized top-left quad: [x0, y0, x1, y1], 0..1 of the page
+    pub quad: [f32; 4],
+    /// char index of the line's first/last character (0-based)
+    pub start: u32,
+    pub end: u32,
+}
+
+/// The precise passage beneath a selection: char range, one clipped
+/// underline quad per line, and the words themselves.
+#[derive(Debug, Clone)]
+pub struct MappedSpan {
+    pub start: u32,
+    pub end: u32,
+    pub lines: Vec<[f32; 4]>,
+    pub quote: String,
+}
+
+pub enum RenderJob {
+    /// Rasterize the page (1-based) at this pixel width.
+    Page { page: u32, quality: u32 },
+    /// The page's text layer as line boxes (1-based).
+    Text { page: u32 },
+    /// Map a selection: the sweep rectangle plus one patch per touched
+    /// text line (already clipped to the sweep's x-extent by the desk).
+    Map { page: u32, rect: [f32; 4], patches: Vec<[f32; 4]> },
 }
 
 #[derive(Debug)]
@@ -63,6 +89,17 @@ pub enum RenderResult {
         page: u32,
         quality: u32,
         img: PageImage,
+    },
+    PageText {
+        page: u32,
+        lines: Vec<TextLine>,
+    },
+    Mapped {
+        page: u32,
+        /// the exact rectangle asked for — answers to superseded
+        /// selections are rejected on arrival
+        rect: [f32; 4],
+        span: Option<MappedSpan>,
     },
     Failed {
         page: u32,
@@ -100,28 +137,50 @@ pub fn spawn_render_worker(
                         // file may appear (mid-copy, slow mount, wrong
                         // name); a later open recovers the whole book, and
                         // every job always gets an answer.
+                        let page = match &job {
+                            RenderJob::Page { page, .. } | RenderJob::Text { page, .. }
+                            | RenderJob::Map { page, .. } => *page,
+                        };
                         let _ = done_tx.send(RenderResult::Failed {
-                            page: job.page,
+                            page,
                             open_failed: true,
                         });
                         continue;
                     }
                 }
-                let page = job.page.saturating_sub(1);
-                let result = doc
-                    .as_ref()
-                    .unwrap()
-                    .render(page, job.quality)
-                    .map(|img| RenderResult::Image {
-                        page: job.page,
-                        quality: job.quality,
-                        img,
-                    })
-                    .unwrap_or(RenderResult::Failed {
-                        page: job.page,
-                        open_failed: false,
-                    });
-                let _ = done_tx.send(result);
+                match job {
+                    RenderJob::Page { page, quality } => {
+                        let r = doc
+                            .as_ref()
+                            .unwrap()
+                            .render(page.saturating_sub(1), quality)
+                            .map(|img| RenderResult::Image { page, quality, img })
+                            .unwrap_or(RenderResult::Failed {
+                                page,
+                                open_failed: false,
+                            });
+                        let _ = done_tx.send(r);
+                    }
+                    RenderJob::Text { page } => {
+                        let r = match doc.as_ref().unwrap().text_lines(page.saturating_sub(1)) {
+                            Ok(lines) => RenderResult::PageText { page, lines },
+                            Err(_) => RenderResult::Failed {
+                                page,
+                                open_failed: false,
+                            },
+                        };
+                        let _ = done_tx.send(r);
+                    }
+                    RenderJob::Map { page, rect, patches } => {
+                        // best-effort: empty paper maps to None
+                        let span = doc
+                            .as_ref()
+                            .unwrap()
+                            .map_selection(page.saturating_sub(1), &patches)
+                            .unwrap_or(None);
+                        let _ = done_tx.send(RenderResult::Mapped { page, rect, span });
+                    }
+                };
             }
         });
     (job_tx, done_rx)
@@ -257,6 +316,94 @@ impl OpenDoc {
             rgba: bitmap.as_rgba_bytes(),
         })
     }
+
+    /// Line boxes of the page's text layer, in reading order, normalized
+    /// to the page (top-left origin). Empty for scans without a text
+    /// layer — those pages keep the click-to-place anchor mode.
+    pub fn text_lines(&self, page_index: u32) -> Result<Vec<TextLine>> {
+        let _g = RENDER_MUX.lock();
+        let (w, h) = self.page_size(page_index)?;
+        let page = self.doc.pages().get(page_index as i32)?;
+        let text = page.text()?;
+        let mut lines = Vec::new();
+        for seg in text.segments().iter() {
+            let cs: Vec<usize> = seg
+                .chars()?
+                .iter()
+                .map(|c| c.index())
+                .collect();
+            let (Some(start), Some(end)) = (cs.first().copied(), cs.last().copied()) else {
+                continue;
+            };
+            lines.push(TextLine {
+                quad: norm_rect(seg.bounds(), w, h),
+                start: start as u32,
+                end: end as u32,
+            });
+        }
+        Ok(lines)
+    }
+
+    /// The precise passage beneath a selection. The UI already knows which
+    /// text lines the sweep touched; it sends one patch per line, clipped
+    /// to the sweep's x-extent, and each patch maps to its exact boundary
+    /// characters — the union range is re-partitioned by pdfium into
+    /// per-line rects clipped to the selection bounds. Empty paper maps
+    /// to `None`.
+    pub fn map_selection(&self, page_index: u32, patches: &[[f32; 4]]) -> Result<Option<MappedSpan>> {
+        let _g = RENDER_MUX.lock();
+        let (w, h) = self.page_size(page_index)?;
+        let page = self.doc.pages().get(page_index as i32)?;
+        let text = page.text()?;
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        for p in patches {
+            let pdf_rect = PdfRect::new(
+                PdfPoints::new((1.0 - p[3]) * h),
+                PdfPoints::new(p[0] * w),
+                PdfPoints::new((1.0 - p[1]) * h),
+                PdfPoints::new(p[2] * w),
+            );
+            let chars: Vec<usize> = match text.chars_inside_rect(pdf_rect) {
+                Ok(cs) => cs.iter().map(|c| c.index()).collect(),
+                Err(_) => continue,
+            };
+            let (Some(a), Some(b)) = (chars.first().copied(), chars.last().copied()) else {
+                continue;
+            };
+            first = Some(first.map_or(a, |f| f.min(a)));
+            last = Some(last.map_or(b, |l| l.max(b)));
+        }
+        let (Some(first), Some(last)) = (first, last) else {
+            return Ok(None);
+        };
+        if last < first {
+            return Ok(None);
+        }
+        let count = last - first + 1;
+        let mut lines = Vec::new();
+        let mut quote = String::new();
+        for seg in text.segments_subset(first, count).iter() {
+            lines.push(norm_rect(seg.bounds(), w, h));
+            quote.push_str(&seg.text());
+        }
+        Ok(Some(MappedSpan {
+            start: first as u32,
+            end: last as u32,
+            lines,
+            quote: quote.chars().take(2000).collect(),
+        }))
+    }
+}
+
+/// A pdf-space rectangle (y-up) as a normalized top-left quad.
+fn norm_rect(r: PdfRect, w: f32, h: f32) -> [f32; 4] {
+    let q = r.to_quad_points();
+    let x0 = (q.left().value / w).clamp(0.0, 1.0);
+    let x1 = (q.right().value / w).clamp(0.0, 1.0);
+    let y0 = (1.0 - q.top().value / h).clamp(0.0, 1.0);
+    let y1 = (1.0 - q.bottom().value / h).clamp(0.0, 1.0);
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
 }
 
 /// Thumbnail + page count in one pass (for the scan worker).
@@ -274,4 +421,28 @@ pub fn rgba_to_png(img: &PageImage) -> Result<Vec<u8>> {
     let mut buf = Cursor::new(Vec::new());
     im.write_to(&mut buf, image::ImageFormat::Png)?;
     Ok(buf.into_inner())
+}
+
+#[cfg(test)]
+mod text_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn pdf_space_flips_to_top_left_screen_space() {
+        // a page 100 wide, 200 tall: a band hugging the pdf TOP edge
+        let r = PdfRect::new(
+            PdfPoints::new(190.0), // bottom (y-up)
+            PdfPoints::new(10.0),
+            PdfPoints::new(196.0), // top
+            PdfPoints::new(90.0),
+        );
+        let q = norm_rect(r, 100.0, 200.0);
+        // top edge (pdf y=196) becomes screen y=(1-196/200)=0.02
+        assert!((q[0] - 0.10).abs() < 1e-6);
+        assert!((q[1] - 0.02).abs() < 1e-6);
+        assert!((q[2] - 0.90).abs() < 1e-6);
+        assert!((q[3] - 0.05).abs() < 1e-6);
+        // y0 stays above y1 (top-left origin), x0 < x1 — a quads contract
+        assert!(q[1] < q[3] && q[0] < q[2]);
+    }
 }

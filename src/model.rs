@@ -91,8 +91,57 @@ pub type AnnotationId = String; // uuid v4
 
 /// Where an annotation is anchored on a page.
 /// Coordinates are normalized (0..1) relative to the *rendered page box*,
+/// A passage of running text a note is married to: the words (quote),
+/// their char range within the page's text layer (pdfium reading order),
+/// and one underline quad per rendered line — normalized to the page,
+/// top-left origin: [x0, y0, x1, y1] with y0 <= y1.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TextSpan {
+    pub start: u32,
+    pub end: u32,
+    pub lines: Vec<[f32; 4]>,
+    pub quote: String,
+}
+
+impl TextSpan {
+    /// Union bounding box of all line quads, normalized [x0, y0, x1, y1].
+    pub fn union(&self) -> [f32; 4] {
+        let mut u = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for l in &self.lines {
+            u[0] = u[0].min(l[0]);
+            u[1] = u[1].min(l[1]);
+            u[2] = u[2].max(l[2]);
+            u[3] = u[3].max(l[3]);
+        }
+        u
+    }
+
+    /// Post-it pin: the middle of the selected block's bounding box.
+    pub fn pin(&self) -> [f32; 2] {
+        let u = self.union();
+        [(u[0] + u[2]) * 0.5, (u[1] + u[3]) * 0.5]
+    }
+
+    /// Marginalia hangs beside the line holding the span's last word.
+    pub fn margin_y(&self) -> f32 {
+        self.lines
+            .last()
+            .map(|l| (l[1] + l[3]) * 0.5)
+            .unwrap_or(0.5)
+    }
+
+    /// Where the marginalia thread lands: the end of the last line —
+    /// the last word of the passage.
+    pub fn thread_end(&self) -> [f32; 2] {
+        self.lines
+            .last()
+            .map(|l| [l[2], (l[1] + l[3]) * 0.5])
+            .unwrap_or([0.5, 0.5])
+    }
+}
+
 /// so annotations survive zooming and resolution changes.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Anchor {
     /// Sticky note: a red pin somewhere on the page plus the card hanging
@@ -113,6 +162,34 @@ pub enum Anchor {
     },
     /// Marginal note hanging beside the page, at this vertical position.
     Margin { y: f32 },
+    /// Post-it married to running text: the pin hovers the span's middle
+    /// and is not draggable — it means something; the card still hangs
+    /// and drags with its own per-view memory, like any post-it.
+    TextPin {
+        span: TextSpan,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_s: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<[f32; 2]>,
+    },
+    /// Marginalia married to running text: hangs beside the line holding
+    /// the span's last word, snapped — the margin dot is not draggable.
+    TextMargin { span: TextSpan },
+}
+
+impl Anchor {
+    /// The kind label the store keeps alongside the anchor JSON.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Anchor::PostIt { .. } => "postit",
+            Anchor::Margin { .. } => "margin",
+            Anchor::TextPin { .. } => "textpin",
+            Anchor::TextMargin { .. } => "textmargin",
+        }
+    }
+
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -265,5 +342,58 @@ mod link_target_json_tests {
         assert_eq!(json, r#"{"t":"annotation","v":"abc"}"#);
         let json = serde_json::to_string(&LinkTarget::Page { book: "fp".into(), page: 3 }).unwrap();
         assert_eq!(json, r#"{"t":"page","v":{"book":"fp","page":3}}"#);
+    }
+}
+
+#[cfg(test)]
+mod text_span_tests {
+    use super::*;
+
+    #[test]
+    fn span_helpers_derive_everything_from_the_lines() {
+        let span = TextSpan {
+            start: 5,
+            end: 99,
+            lines: vec![[0.1, 0.2, 0.9, 0.24], [0.1, 0.3, 0.4, 0.34]],
+            quote: "the aquarian door".into(),
+        };
+        // union box spans both lines; the postit pin rides its middle
+        assert_eq!(span.union(), [0.1, 0.2, 0.9, 0.34]);
+        assert_eq!(span.pin(), [0.5, 0.27]);
+        // marginalia hangs beside the LAST line, thread at its end
+        assert!((span.margin_y() - 0.32).abs() < 1e-6);
+        assert_eq!(span.thread_end(), [0.4, 0.32]);
+    }
+
+    #[test]
+    fn text_anchors_round_trip_with_stable_tags() {
+        let span = TextSpan {
+            start: 3,
+            end: 40,
+            lines: vec![[0.0, 0.1, 1.0, 0.16]],
+            quote: "hello".into(),
+        };
+        let pin = Anchor::TextPin {
+            span,
+            card: Some([0.2, 0.3]),
+            card_s: None,
+            size: None,
+        };
+        let json = serde_json::to_string(&pin).unwrap();
+        assert!(json.contains("\"text_pin\""), "{json}");
+        assert!(!json.contains("card_s"), "absent options stay absent: {json}");
+        let back: Anchor = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, pin);
+
+        // old notes keep loading: the two original variants unchanged
+        let old: Anchor = serde_json::from_str(
+            r#"{"kind":"margin","y":0.25}"#
+        )
+        .unwrap();
+        assert_eq!(old, Anchor::Margin { y: 0.25 });
+        let tm: Anchor =
+            serde_json::from_str(r#"{"kind":"text_margin","span":{"start":1,"end":2,"lines":[[0.0,0.0,1.0,1.0]],"quote":"q"}}"#)
+                .unwrap();
+        assert!(matches!(tm, Anchor::TextMargin { .. }));
     }
 }

@@ -59,7 +59,7 @@ pub fn export(store: &Store, book: &BookMeta) -> Result<std::path::PathBuf> {
         items.push(SidecarAnnotation {
             id: ann.id.clone(),
             page: ann.page,
-            anchor: ann.anchor,
+            anchor: ann.anchor.clone(),
             body: ann.body.clone(),
             color: ann.color.clone(),
             created_at: ann.created_at,
@@ -122,7 +122,7 @@ pub fn import(store: &Store, sidecar_path: &Path) -> Result<(usize, usize, usize
                 snapshot[i] = Annotation {
                     id: sc.id.clone(),
                     page: sc.page,
-                    anchor: sc.anchor,
+                    anchor: sc.anchor.clone(),
                     body: sc.body.clone(),
                     color: sc.color.clone(),
                     created_at: sc.created_at,
@@ -135,7 +135,7 @@ pub fn import(store: &Store, sidecar_path: &Path) -> Result<(usize, usize, usize
                 let ann = Annotation {
                     id: sc.id.clone(),
                     page: sc.page,
-                    anchor: sc.anchor,
+                    anchor: sc.anchor.clone(),
                     body: sc.body.clone(),
                     color: sc.color.clone(),
                     created_at: sc.created_at,

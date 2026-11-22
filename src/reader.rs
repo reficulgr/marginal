@@ -30,6 +30,20 @@ pub enum ArmMode {
 pub struct EditingNote {
     pub id: AnnotationId,
     pub buf: String,
+    /// when the editor opened: the pass that opens it is also the pass of
+    /// the pointer release that opened it, so a short grace keeps that
+    /// very click from being read as an "edit elsewhere" commit
+    pub born: std::time::Instant,
+}
+
+impl EditingNote {
+    fn fresh(id: impl Into<AnnotationId>, buf: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            buf: buf.into(),
+            born: std::time::Instant::now(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -54,6 +68,8 @@ pub struct Reader {
     pub book: BookMeta,
     pub doc_info: Option<DocInfo>,
     pub page: u32, // 1-based
+    /// the page last persisted — a watch in show() saves every actual move
+    saved_page: u32,
     pub page_count: u32,
     pub zoom: f32,
 
@@ -86,6 +102,25 @@ pub struct Reader {
     /// time of the latest failure and how many failures in a row — the
     /// backoff between auto-retries grows with the count
     render_failed: std::collections::HashMap<u32, FailedRender>,
+    /// pages with a render wish out, and when the wish was first made —
+    /// drives the loading ring on the placeholder page
+    render_asked: std::collections::HashMap<u32, std::time::Instant>,
+    /// the page's text layer as line boxes, extracted on demand (worker)
+    page_lines: std::collections::HashMap<u32, Vec<crate::pdf::TextLine>>,
+    /// pages with a text extraction in flight
+    text_pending: std::collections::HashSet<u32>,
+    /// live selection drag: (sheet page, normalized start point)
+    select_drag: Option<(u32, [f32; 2])>,
+    /// a finished selection: (sheet page, normalized rect [x0,y0,x1,y1])
+    /// — the raw drag box the worker refines into exact words
+    selection: Option<(u32, [f32; 4])>,
+    /// the worker's precise answer for the standing selection
+    mapped: Option<(u32, crate::pdf::MappedSpan)>,
+    /// a refined mapping in flight: (page, the exact rect asked for)
+    map_pending: Option<(u32, [f32; 4])>,
+    /// an arm button clicked while the mapping was still in flight —
+    /// fulfilled the moment the answer lands
+    await_arm: Option<ArmMode>,
     /// the render worker channel (pdfium lives entirely off the UI thread)
     render_tx: Option<std::sync::mpsc::Sender<RenderJob>>,
     render_rx: Option<std::sync::mpsc::Receiver<RenderResult>>,
@@ -219,6 +254,15 @@ impl Reader {
         let flags = crate::store::with_store(&store, |s| s.flags_for_book(book.id))
             .unwrap_or_default();
         crate::store::with_store(&store, |s| s.touch_opened(book.id)).ok();
+        // where the reader last left this book — clamped to what the scan
+        // believed this file holds (the file may have changed underneath)
+        let remembered =
+            crate::store::with_store(&store, |s| s.last_page(book.id))
+                .ok()
+                .flatten()
+                .map(|p| p.min(page_count))
+                .unwrap_or(1)
+                .max(1);
         // book-view preference
         let facing_pref = {
             let stored = crate::store::with_store(&store, |s| s.get_meta("facing"))
@@ -232,7 +276,8 @@ impl Reader {
             facing: facing_pref,
             store,
             book,
-            page: 1,
+            page: remembered,
+            saved_page: remembered,
             page_count,
             zoom: 1.0,
             page_tex_cache: Default::default(),
@@ -247,6 +292,14 @@ impl Reader {
             render_waiting: Vec::new(),
             render_sent: 0,
             render_failed: Default::default(),
+            render_asked: Default::default(),
+            page_lines: Default::default(),
+            text_pending: Default::default(),
+            select_drag: None,
+            selection: None,
+            mapped: None,
+            map_pending: None,
+            await_arm: None,
             render_tx: Some(render_tx),
             render_rx: Some(render_rx),
             armed: None,
@@ -345,7 +398,11 @@ impl Reader {
 
         // pass 1: register user-placed cards by which margin they occupy
         for ann in page_anns {
-            let Anchor::PostIt { card, card_s, size, .. } = ann.anchor else { continue };
+            let (card, card_s, size) = match ann.anchor {
+                Anchor::PostIt { card, card_s, size, .. }
+                | Anchor::TextPin { card, card_s, size, .. } => (card, card_s, size),
+                _ => continue,
+            };
             let user_slot = if self.facing { card_s } else { card };
             let Some([cx, cy]) = user_slot else { continue };
             let [w, h] = size.unwrap_or(default_size);
@@ -364,15 +421,13 @@ impl Reader {
 
         // pass 2: hang the rest by nearest allowed edge
         for ann in page_anns {
-            let Anchor::PostIt {
-                x,
-                y,
-                card,
-                card_s,
-                size,
-            } = ann.anchor
-            else {
-                continue;
+            // a text note's pin is derived from its passage's middle
+            let (pin_pt, card, card_s, size) = match ann.anchor {
+                Anchor::PostIt { x, y, card, card_s, size, .. } => ([x, y], card, card_s, size),
+                Anchor::TextPin { ref span, card, card_s, size } => {
+                    (span.pin(), card, card_s, size)
+                }
+                _ => continue,
             };
             let user_slot = if self.facing { card_s } else { card };
             match user_slot {
@@ -393,10 +448,10 @@ impl Reader {
                         T,
                         B,
                     }
-                    let d_left = x;
-                    let d_right = 1.0 - x;
-                    let d_top = y;
-                    let d_bottom = 1.0 - y;
+                    let d_left = pin_pt[0];
+                    let d_right = 1.0 - pin_pt[0];
+                    let d_top = pin_pt[1];
+                    let d_bottom = 1.0 - pin_pt[1];
                     let side = match outer_left {
                         Some(true) => {
                             if d_top <= d_left.min(d_bottom) {
@@ -432,22 +487,22 @@ impl Reader {
                     match side {
                         Side::L => {
                             let cx = -(w + 18.0) / pw;
-                            let cy = stack_along_h(y, &mut left_stack, h_frac);
+                            let cy = stack_along_h(pin_pt[1], &mut left_stack, h_frac);
                             out.insert(ann.id.clone(), [cx, cy]);
                         }
                         Side::R => {
                             let cx = 1.0 + 18.0 / pw;
-                            let cy = stack_along_h(y, &mut right_stack, h_frac);
+                            let cy = stack_along_h(pin_pt[1], &mut right_stack, h_frac);
                             out.insert(ann.id.clone(), [cx, cy]);
                         }
                         Side::T => {
                             let cy = -(h + 16.0) / ph;
-                            let cx = stack_along_v(x, &mut top_stack, w_frac);
+                            let cx = stack_along_v(pin_pt[0], &mut top_stack, w_frac);
                             out.insert(ann.id.clone(), [cx, cy]);
                         }
                         Side::B => {
                             let cy = 1.0 + 16.0 / ph;
-                            let cx = stack_along_v(x, &mut bottom_stack, w_frac);
+                            let cx = stack_along_v(pin_pt[0], &mut bottom_stack, w_frac);
                             out.insert(ann.id.clone(), [cx, cy]);
                         }
                     }
@@ -498,6 +553,59 @@ impl Reader {
     pub fn show(&mut self, ui: &mut Ui, on_back: &mut dyn FnMut()) {
         // swap in page textures the render worker finished off-thread
         self.poll_renders(ui.ctx());
+
+        // ctrl +/-/0 mirror the toolbar's + - and Fit buttons (the same
+        // 1.15× steps; 0 = Fit: zoom 1 + pan re-centered). While a note is
+        // being typed, keys stay the note's. egui's own gui-zoom shortcut
+        // for these keys is switched off app-level, so they scale the
+        // page, not the furniture.
+        if self.editing.is_none() {
+            ui.input(|i| {
+                if !i.modifiers.ctrl {
+                    return;
+                }
+                if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                    self.zoom = (self.zoom * 1.15).min(4.0);
+                }
+                if i.key_pressed(egui::Key::Minus) {
+                    self.zoom = (self.zoom / 1.15).max(0.35);
+                }
+                if i.key_pressed(egui::Key::Num0) {
+                    self.zoom = 1.0;
+                    self.pan = Vec2::ZERO;
+                }
+            });
+        }
+
+        // Esc drops the selection (notes end their own Esc inside the
+        // editor); switching pages drops it too — a passage is of one page
+        {
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc {
+                if self.editing.is_none() {
+                    self.select_drag = None;
+                    self.selection = None;
+                    self.mapped = None;
+                    self.map_pending = None;
+                    self.await_arm = None;
+                }
+            }
+        }
+
+        // remember where the reader is: every actual move persists once —
+        // link jumps and MARGINAL_OPEN specs set go_to_page after open, so
+        // the memory never beats an explicit target
+        if self.page != self.saved_page {
+            self.saved_page = self.page;
+            crate::store::with_store(&self.store, |s| s.set_last_page(self.book.id, self.page))
+                .ok();
+            // a passage is of exactly one page: moving drops the selection
+            self.select_drag = None;
+            self.selection = None;
+            self.mapped = None;
+            self.map_pending = None;
+            self.await_arm = None;
+        }
 
         // error toast (bottom strip)
         if let Some(err) = self.error.clone() {
@@ -580,30 +688,26 @@ impl Reader {
                 if ui
                     .button(if self.armed == Some(ArmMode::PostIt) {
                         "📌 click page…"
+                    } else if self.selection.is_some() {
+                        "📌 note the words"
                     } else {
                         "📌 Post-it"
                     })
                     .clicked()
                 {
-                    self.armed = if self.armed == Some(ArmMode::PostIt) {
-                        None
-                    } else {
-                        Some(ArmMode::PostIt)
-                    };
+                    self.arm_or_text_note(ArmMode::PostIt);
                 }
                 if ui
                     .button(if self.armed == Some(ArmMode::Margin) {
                         "🗒 click page…"
+                    } else if self.selection.is_some() {
+                        "🗒 note the words"
                     } else {
                         "🗒 Marginalia"
                     })
                     .clicked()
                 {
-                    self.armed = if self.armed == Some(ArmMode::Margin) {
-                        None
-                    } else {
-                        Some(ArmMode::Margin)
-                    };
+                    self.arm_or_text_note(ArmMode::Margin);
                 }
                 if ui
                     .button(if self.armed == Some(ArmMode::Flag) {
@@ -1150,13 +1254,70 @@ impl Reader {
                     FontId::proportional(12.0),
                     Color32::from_rgb(150, 145, 135),
                 );
+            } else if let Some(started) = self.render_asked.get(&page_no) {
+                // a wish is out: a small ring fills from 12 o'clock so the
+                // desk reads "coming", not "dead". ~5s mental budget —
+                // previews land well inside it; past that the ring caps at
+                // 90% rather than ever implying done-while-stuck.
+                let frac = (started.elapsed().as_secs_f32() / 5.0).min(0.9);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+                paint_fill_ring(
+                    ui.painter(),
+                    page_rect.center() + vec2(0.0, 24.0),
+                    8.0,
+                    frac,
+                    Color32::from_black_alpha(35),
+                    Color32::from_rgb(70, 110, 140),
+                );
             }
         }
 
-        // page interaction: armed hint + creation (space-pan suppresses clicks)
+        // text-anchored marks live under everything the notes paint — the
+        // selection preview and any mapped span on this sheet draw first
+        let pointer_now = ui.input(|i| i.pointer.hover_pos());
+        let sel_rect: Option<[f32; 4]> =
+            if self.select_drag.as_ref().map(|(pg, _)| *pg) == Some(page_no) {
+                pointer_now.map(|p| {
+                    let s = self.select_drag.as_ref().map(|(_, s)| *s).unwrap_or([0.0, 0.0]);
+                    let e = norm_page_pt(p, page_rect);
+                    [
+                        s[0].min(e[0]),
+                        s[1].min(e[1]),
+                        s[0].max(e[0]),
+                        s[1].max(e[1]),
+                    ]
+                })
+            } else {
+                self.selection
+                    .as_ref()
+                    .and_then(|(pg, r)| (*pg == page_no).then(|| *r))
+            };
+        if let Some(rect) = sel_rect {
+            let mapped_now = self
+                .mapped
+                .as_ref()
+                .filter(|(pg, _)| *pg == page_no && self.selection.is_some())
+                .map(|(_, s)| s.lines.clone());
+            match mapped_now {
+                Some(lines) => paint_text_mark(ui.painter(), page_rect, &lines, true),
+                None => {
+                    if let Some(lines) = self.page_lines.get(&page_no) {
+                        let touched = drag_lines(lines, rect);
+                        paint_text_mark(ui.painter(), page_rect, &touched, false);
+                    }
+                }
+            }
+        }
+
+        // page interaction: armed hint + creation, PLUS text selection —
+        // a left drag over plain paper sweeps the words beneath it (cards
+        // and dots sit above and keep their own responses: hit-testing
+        // favors later widgets, so ink is never selected through). A bare
+        // click on paper clears a standing selection instead of planting.
         let page_id = egui::Id::unique(("reader-page", self.book.id, page_no));
         ui.advance_cursor_after_rect(page_rect);
-        let resp = ui.interact(page_rect, page_id, Sense::click());
+        let resp = ui.interact(page_rect, page_id, Sense::click_and_drag());
 
         if self.armed.is_some() {
             if let Some(p) = resp.hover_pos() {
@@ -1175,8 +1336,51 @@ impl Reader {
                 );
             }
         }
-        if resp.clicked() && allow_clicks {
-            if let Some(p) = resp.hover_pos() {
+        // the pointer can select here — pull the text layer once
+        let has_lines = self.page_lines.contains_key(&page_no);
+        if !has_lines && resp.hovered() && allow_clicks {
+            self.request_text(page_no);
+        }
+        if allow_clicks && resp.drag_started() {
+            if has_lines {
+                if let Some(p) = resp.hover_pos() {
+                    self.select_drag = Some((page_no, norm_page_pt(p, page_rect)));
+                    self.selection = None;
+                    self.mapped = None;
+                }
+            }
+        } else if allow_clicks
+            && resp.drag_stopped()
+            && self.select_drag.as_ref().map(|(pg, _)| *pg) == Some(page_no)
+        {
+            let start = self.select_drag.take().map(|(_, s)| s).unwrap_or([0.0, 0.0]);
+            if let Some(p) = resp
+                .interact_pointer_pos()
+                .or_else(|| resp.hover_pos())
+            {
+                let e = norm_page_pt(p, page_rect);
+                let rect = [
+                    start[0].min(e[0]),
+                    start[1].min(e[1]),
+                    start[0].max(e[0]),
+                    start[1].max(e[1]),
+                ];
+                // a tap, not a sweep: too small to hold words
+                if (rect[2] - rect[0]) * page_rect.width() > 6.0
+                    || (rect[3] - rect[1]) * page_rect.height() > 6.0
+                {
+                    self.selection = Some((page_no, rect));
+                    self.request_map(page_no, rect);
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else if allow_clicks && resp.clicked() {
+            if self.select_drag.take().is_some()
+                || self.selection.take().is_some()
+                || self.mapped.take().is_some()
+            {
+                self.await_arm = None;
+            } else if let Some(p) = resp.hover_pos() {
                 self.on_page_clicked(p, page_rect, page_no, postit_min);
             }
         }
@@ -1185,7 +1389,7 @@ impl Reader {
         let auto_hang =
             self.compute_auto_hangs(page_anns, page_rect, postit_min, if strip_left { Some(true) } else { Some(false) });
         for ann in page_anns {
-            if let Anchor::PostIt { .. } = ann.anchor {
+            if matches!(ann.anchor, Anchor::PostIt { .. } | Anchor::TextPin { .. }) {
                 let auto = auto_hang.get(&ann.id).copied();
                 self.draw_postit(ui, ann, page_rect, auto, bars);
             }
@@ -1193,7 +1397,7 @@ impl Reader {
         // marginalia: chalk in the outer margin of the spread
         let has_margin_notes = page_anns
             .iter()
-            .any(|a| matches!(a.anchor, Anchor::Margin { .. }));
+            .any(|a| matches!(a.anchor, Anchor::Margin { .. } | Anchor::TextMargin { .. }));
         if has_margin_notes {
             let strip_rect = if strip_left {
                 Rect::from_min_size(
@@ -1221,7 +1425,14 @@ impl Reader {
                 let cols: Vec<MarginCol> = page_anns
                     .iter()
                     .filter_map(|ann| {
-                        let Anchor::Margin { y } = &ann.anchor else { return None };
+                        // a geometric note keeps its stored dot height; a
+                        // note born from words derives its dot from the
+                        // line holding the span's last word
+                        let dot_frac = match &ann.anchor {
+                            Anchor::Margin { y } => *y,
+                            Anchor::TextMargin { span } => span.margin_y(),
+                            _ => return None,
+                        };
                         let natural_w = strip_rect.width() - 12.0;
                         // room to widen: outward from the page, bounded by
                         // the live window edge
@@ -1232,7 +1443,7 @@ impl Reader {
                         };
                         Some(MarginCol {
                             id: ann.id.clone(),
-                            dot_y: strip_rect.top() + y * page_rect.height(),
+                            dot_y: strip_rect.top() + dot_frac * page_rect.height(),
                             body: if ann.body.is_empty() {
                                 "…".to_string()
                             } else {
@@ -1248,7 +1459,7 @@ impl Reader {
                 }
             }
             for ann in page_anns {
-                if let Anchor::Margin { .. } = ann.anchor {
+                if matches!(ann.anchor, Anchor::Margin { .. } | Anchor::TextMargin { .. }) {
                     let place = solved.get(&ann.id).copied();
                     self.draw_margin_note(ui, ann, strip_rect, page_rect, bars, place);
                 }
@@ -1277,7 +1488,17 @@ impl Reader {
         let full_q: u32 = (ctx.pixels_per_point() * 1.7)
             .max(1100.0)
             .min(2000.0) as u32;
-        let target_q = if scrub_recent { full_q.min(520) } else { full_q };
+        // Cold pages take their first beat at preview quality: a 520px
+        // render is ~5x faster than a full one, so the page lands instead
+        // of sitting on "…" (a dense RPG page takes seconds at full
+        // quality). The cached preview then upgrades to full through the
+        // cache path below — the same ladder the scrub window already
+        // rides.
+        let target_q = if scrub_recent || self.page_tex_cache.get(&page_no).is_none() {
+            full_q.min(520)
+        } else {
+            full_q
+        };
 
         if let Some(t) = self.page_tex_cache.get_mut(&page_no) {
             t.last_used = now;
@@ -1360,7 +1581,6 @@ impl Reader {
         let Some(mode) = self.armed else { return };
         let nx = ((p.x - page_rect.left()) / page_rect.width()).clamp(0.0, 1.0);
         let ny = ((p.y - page_rect.top()) / page_rect.height()).clamp(0.0, 1.0);
-        let now = now_secs();
 
         // a tab doesn't take a chosen spot: it takes its page's address —
         // the page's precise percentage along the top edge, the same math
@@ -1384,10 +1604,7 @@ impl Reader {
             };
             crate::store::with_store(&self.store, |s| s.insert_flag(self.book.id, &flag)).ok();
             // spawn straight into in-place editing, exactly like a fresh post-it
-            self.editing = Some(EditingNote {
-                id: flag.id.clone(),
-                buf: String::new(),
-            });
+            self.editing = Some(EditingNote::fresh(flag.id.clone(), String::new()));
             self.flags.push(flag);
             // the strip reads in book order — keep the vec there after
             // every in-session mutation (stable sort keeps sibling order)
@@ -1396,38 +1613,19 @@ impl Reader {
             return;
         }
 
-        let (anchor, default_color) = match mode {
-            ArmMode::PostIt => (
-                Anchor::PostIt {
-                    x: nx,
-                    y: ny,
-                    card: None,
-                    card_s: None,
-                    size: Some(default_size),
-                },
-                "yellow",
-            ),
-            ArmMode::Margin => (Anchor::Margin { y: ny }, "blue"),
+        let anchor = match mode {
+            ArmMode::PostIt => Anchor::PostIt {
+                x: nx,
+                y: ny,
+                card: None,
+                card_s: None,
+                size: Some(default_size),
+            },
+            ArmMode::Margin => Anchor::Margin { y: ny },
             // tabs already returned above
             ArmMode::Flag => unreachable!("flag placement returns early"),
         };
-        let ann = Annotation {
-            id: uuid::Uuid::new_v4().to_string(),
-            page: page_no,
-            anchor,
-            body: String::new(),
-            color: default_color.into(),
-            created_at: now,
-            updated_at: now,
-        };
-        crate::store::with_store(&self.store, |s| s.insert_annotation(self.book.id, &ann)).ok();
-        self.annotations.push(ann.clone());
-        // cards auto-hug on draw; the user's own drags freeze them per view mode
-        self.armed = None;
-        self.editing = Some(EditingNote {
-            id: ann.id,
-            buf: String::new(),
-        });
+        self.spawn_annotation(page_no, anchor);
     }
 
     // ==================================================================
@@ -1541,6 +1739,7 @@ impl Reader {
             // ---- in-place editing, the same way as marginalia & post-its ----
             if editing_this {
                 let editing = self.editing.take().unwrap();
+                let fresh = editing.born.elapsed() < std::time::Duration::from_millis(350);
                 let edit_rect = Rect::from_min_size(
                     pos2(xc + cw * 0.5 + 6.0, edge + 4.0),
                     vec2(150.0, 26.0),
@@ -1577,13 +1776,10 @@ impl Reader {
                     FontId::proportional(10.0),
                     Color32::from_rgb(140, 140, 145),
                 );
-                if editor_should_commit(ui, &resp, edit_rect) {
+                if editor_should_commit(ui, &resp, edit_rect, fresh) {
                     self.save_flag_label(&flag.id, &buf);
                 } else {
-                    self.editing = Some(EditingNote {
-                        id: editing.id,
-                        buf,
-                    });
+                    self.editing = Some(EditingNote::fresh(editing.id, buf));
                 }
                 continue;
             }
@@ -1601,15 +1797,9 @@ impl Reader {
             // a blank tab asks to be written on; double-click retypes a
             // named one, exactly like the notes' inline editing
             if resp.double_clicked() {
-                self.editing = Some(EditingNote {
-                    id: flag.id.clone(),
-                    buf: flag.label.clone(),
-                });
+                self.editing = Some(EditingNote::fresh(flag.id.clone(), flag.label.clone()));
             } else if resp.clicked() && flag.label.trim().is_empty() {
-                self.editing = Some(EditingNote {
-                    id: flag.id.clone(),
-                    buf: flag.label.clone(),
-                });
+                self.editing = Some(EditingNote::fresh(flag.id.clone(), flag.label.clone()));
             }
             resp.context_menu(|menu| {
                 let mut picked: Option<String> = None;
@@ -1632,10 +1822,7 @@ impl Reader {
                     menu.close();
                 }
                 if menu.button("Rename tab").clicked() {
-                    self.editing = Some(EditingNote {
-                        id: flag.id.clone(),
-                        buf: flag.label.clone(),
-                    });
+                    self.editing = Some(EditingNote::fresh(flag.id.clone(), flag.label.clone()));
                     menu.close();
                 }
                 if menu.button("Delete tab").clicked() {
@@ -1686,11 +1873,21 @@ impl Reader {
     /// metadata (page count, outline, page sizes) the first time it lands,
     /// and surface one error if the book itself won't open.
     fn poll_renders(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.render_rx else { return };
-        let mut repaint = false;
-        loop {
-            let Ok(result) = rx.try_recv() else { break };
-            repaint = true;
+        // drain first so note-birth (which touches &mut self) can't race
+        // the channel borrow
+        let results: Vec<RenderResult> = {
+            let Some(rx) = &self.render_rx else { return };
+            let mut out = Vec::new();
+            loop {
+                match rx.try_recv() {
+                    Ok(r) => out.push(r),
+                    Err(_) => break,
+                }
+            }
+            out
+        };
+        let repaint = !results.is_empty();
+        for result in results {
             // Meta is the worker's hello, not an answer to a job; every job
             // answer frees the pipe for the next wish
             if !matches!(result, RenderResult::Meta(_)) {
@@ -1699,6 +1896,11 @@ impl Reader {
             match result {
                 RenderResult::Meta(meta) => {
                     self.page_count = meta.page_count.max(1);
+                    // the file may differ from the scan (replaced, shrunk):
+                    // never sit past its end
+                    if self.page > self.page_count {
+                        self.page = self.page_count;
+                    }
                     self.chapter_marks = meta.outline.clone();
                     self.doc_info = Some(meta);
                     crate::store::with_store(&self.store, |s| {
@@ -1727,6 +1929,8 @@ impl Reader {
                     // a success clears the failure memory: the next failure
                     // starts the backoff ladder from 4s again
                     self.render_failed.remove(&page);
+                    // the wish is answered: the loading ring goes away
+                    self.render_asked.remove(&page);
                     // Evict the least-recently-*shown* page: the desk touches
                     // every visible sheet each frame, so a page on screen can
                     // never be the victim. The old pick — the first key in the
@@ -1750,6 +1954,7 @@ impl Reader {
                     // or not-yet-finished-copy file pace its re-attempts
                     // instead of being hammered every frame
                     let now = std::time::Instant::now();
+                    self.render_asked.remove(&page); // no wish out → no ring
                     match self.render_failed.entry(page) {
                         std::collections::hash_map::Entry::Occupied(mut e) => {
                             let f = e.get_mut();
@@ -1766,6 +1971,27 @@ impl Reader {
                         } else {
                             format!("could not render page {page}")
                         });
+                    }
+                }
+                RenderResult::PageText { page, lines } => {
+                    self.text_pending.remove(&page);
+                    self.page_lines.insert(page, lines);
+                }
+                RenderResult::Mapped { page, rect, span } => {
+                    // stale answers (a superseded selection) are refused
+                    if self.map_pending != Some((page, rect)) {
+                        continue;
+                    }
+                    self.map_pending = None;
+                    if self.selection.as_ref().map(|(p, _)| *p) == Some(page) {
+                        self.mapped = span.map(|s| (page, s));
+                        // an arm button clicked while the words were still
+                        // being found — birth the note now
+                        if let Some(mode) = self.await_arm.take() {
+                            if let Some((_, sp)) = self.mapped.take() {
+                                self.create_text_note(mode, page, sp);
+                            }
+                        }
                     }
                 }
             }
@@ -1793,6 +2019,11 @@ impl Reader {
             self.render_failed.remove(&page);
         }
         merge_wish(&mut self.render_waiting, page, quality);
+        // the ring on the placeholder runs from the first ask, not from
+        // the send — a queued-but-unpumped wish is still "coming"
+        self.render_asked
+            .entry(page)
+            .or_insert_with(std::time::Instant::now);
         self.pump_renders();
     }
 
@@ -1811,7 +2042,7 @@ impl Reader {
         };
         let (page, quality) = self.render_waiting.remove(idx);
         if let Some(tx) = &self.render_tx {
-            let _ = tx.send(RenderJob { page, quality });
+            let _ = tx.send(RenderJob::Page { page, quality });
             self.render_sent += 1;
         }
     }
@@ -1830,6 +2061,111 @@ impl Reader {
     }
 
     // ==================================================================
+    // Text selection → text-anchored notes
+    // ==================================================================
+
+    /// Pull a page's text layer (line boxes) the first time the pointer
+    /// can select on it. Scans without text answer empty and simply
+    /// never offer selection — those pages keep click-to-place.
+    fn request_text(&mut self, page: u32) {
+        if self.page_lines.contains_key(&page) || !self.text_pending.insert(page) {
+            return;
+        }
+        if let Some(tx) = &self.render_tx {
+            let _ = tx.send(RenderJob::Text { page });
+        } else {
+            self.text_pending.remove(&page);
+        }
+    }
+
+    /// Refine a finished selection into exact words: the desk clips each
+    /// touched line to the sweep, the worker maps every patch to its
+    /// boundary characters and re-partitions the range.
+    fn request_map(&mut self, page: u32, rect: [f32; 4]) {
+        let patches = self
+            .page_lines
+            .get(&page)
+            .map(|lines| selection_patches(lines, rect));
+        if let (Some(tx), Some(patches)) = (&self.render_tx, patches) {
+            let _ = tx.send(RenderJob::Map { page, rect, patches });
+            self.map_pending = Some((page, rect));
+        } else {
+            self.map_pending = None; // no text layer: the selection stays raw
+        }
+    }
+
+    /// A note born from words. The selection's page wins — in book view
+    /// a passage on the left sheet must stick to that sheet even when
+    /// the spread anchor sits elsewhere.
+    fn create_text_note(&mut self, mode: ArmMode, page: u32, mapped: crate::pdf::MappedSpan) {
+        let span = crate::model::TextSpan {
+            start: mapped.start,
+            end: mapped.end,
+            lines: mapped.lines,
+            quote: mapped.quote,
+        };
+        let anchor = match mode {
+            ArmMode::PostIt => Anchor::TextPin {
+                span,
+                card: None,
+                card_s: None,
+                size: None,
+            },
+            ArmMode::Margin => Anchor::TextMargin { span },
+            // tabs don't take text — a tab hangs at a page's address
+            ArmMode::Flag => return,
+        };
+        self.spawn_annotation(page, anchor);
+        let _ = self.selection.take();
+        let _ = self.mapped.take();
+        self.await_arm = None;
+    }
+
+    /// Insert, remember, and open for typing — shared by click-to-place
+    /// and born-from-words notes.
+    fn spawn_annotation(&mut self, page: u32, anchor: Anchor) {
+        let now = now_secs();
+        let color = match anchor {
+            Anchor::PostIt { .. } | Anchor::TextPin { .. } => "yellow",
+            _ => "blue",
+        };
+        let ann = Annotation {
+            id: uuid::Uuid::new_v4().to_string(),
+            page,
+            anchor,
+            body: String::new(),
+            color: color.into(),
+            created_at: now,
+            updated_at: now,
+        };
+        crate::store::with_store(&self.store, |s| s.insert_annotation(self.book.id, &ann)).ok();
+        self.annotations.push(ann.clone());
+        self.armed = None;
+        self.editing = Some(EditingNote::fresh(ann.id, String::new()));
+    }
+
+    /// The one 📌/🗒 arm rule: with a finished selection the note is born
+    /// from the words — at once if the precise mapping landed, else the
+    /// arm is claimed and fulfilled on arrival. Without a selection the
+    /// old arm-and-click-to-place flow stands.
+    fn arm_or_text_note(&mut self, mode: ArmMode) {
+        if let Some((page, _)) = self.selection.clone() {
+            match (self.mapped.take(), self.await_arm.take()) {
+                (Some((p, span)), _) if p == page => self.create_text_note(mode, page, span),
+                _ => {
+                    self.await_arm = Some(mode);
+                }
+            }
+            return;
+        }
+        self.armed = if self.armed == Some(mode) {
+            None
+        } else {
+            Some(mode)
+        };
+    }
+
+    // ==================================================================
     // Post-its
     // ==================================================================
 
@@ -1844,15 +2180,24 @@ impl Reader {
         auto: Option<[f32; 2]>,
         bars: &mut Vec<(Annotation, Rect)>,
     ) {
-        let Anchor::PostIt {
-            x,
-            y,
-            card,
-            card_s,
-            size: size_stored,
-        } = ann.anchor
-        else {
-            return;
+        // where the pin sits: a geometric note keeps its stored spot; a
+        // note born from words derives it from the middle of the passage
+        // — and that pin is semantic, so it cannot be dragged
+        let (pin_xy, card, card_s, size_stored, pin_movable) = match ann.anchor {
+            Anchor::PostIt {
+                x,
+                y,
+                card,
+                card_s,
+                size,
+            } => ([x, y], card, card_s, size, true),
+            Anchor::TextPin {
+                ref span,
+                card,
+                card_s,
+                size,
+            } => (span.pin(), card, card_s, size, false),
+            _ => return,
         };
         // per-view-mode slot: user-set position wins, else auto-hug the pin
         let user_slot = if self.facing { card_s } else { card };
@@ -1873,8 +2218,8 @@ impl Reader {
         let text_w = w - 2.0 * pad;
 
         let pin_pos = pos2(
-            page_rect.min.x + x * page_rect.width(),
-            page_rect.min.y + y * page_rect.height(),
+            page_rect.min.x + pin_xy[0] * page_rect.width(),
+            page_rect.min.y + pin_xy[1] * page_rect.height(),
         );
 
         // ---- effective height: ink + padding (ann body, or live buffer) ----
@@ -1896,8 +2241,10 @@ impl Reader {
 
         // ---- if editing, the live buffer drives growth ----
         let editing_this = self.editing.as_ref().map(|e| e.id == ann.id).unwrap_or(false);
+        let mut editing_fresh = false;
         let editing = if editing_this {
             let e = self.editing.take().unwrap();
+            editing_fresh = e.born.elapsed() < std::time::Duration::from_millis(350);
             let g = crate::theme::layout_note(ui, e.buf.as_str(), text_w, Color32::TRANSPARENT);
             h_eff = h.max(min_h).max((g.size().y + 2.0 * pad).ceil());
             card = Rect::from_min_size(card_top, vec2(w, h_eff));
@@ -1929,7 +2276,7 @@ impl Reader {
         }
         let pin_radius = if pin_resp.hovered() || pin_resp.dragged() { 6.5 } else { 4.5 };
         ui.painter().circle_filled(pin_pos, pin_radius, crate::theme::PIN_RED);
-        if pin_resp.hovered() || pin_resp.dragged() {
+        if pin_movable && (pin_resp.hovered() || pin_resp.dragged()) {
             ui.painter().text(
                 pin_pos + vec2(8.0, -12.0),
                 Align2::LEFT_BOTTOM,
@@ -2010,7 +2357,7 @@ impl Reader {
                 FontId::proportional(10.0),
                 Color32::from_rgb(140, 140, 145),
             );
-            if editor_should_commit(ui, &resp, card) {
+            if editor_should_commit(ui, &resp, card, editing_fresh) {
                 let mut saved = self.fetch_annotation(&ann.id).unwrap_or_else(|| ann.clone());
                 saved.body = editing.buf.clone();
                 saved.updated_at = now_secs();
@@ -2056,10 +2403,22 @@ impl Reader {
                     *card = Some(new_pos);
                 }
             }
+            if let Anchor::TextPin { card, card_s, .. } = &mut moved.anchor {
+                let new_pos = [
+                    cx + delta.x / page_rect.width(),
+                    cy + delta.y / page_rect.height(),
+                ];
+                if self.facing {
+                    *card_s = Some(new_pos);
+                } else {
+                    *card = Some(new_pos);
+                }
+            }
             self.save_annotation(moved);
         }
-        // drag the pin to re-target (stays on the page)
-        if pin_resp.dragged() {
+        // drag the pin to re-target (stays on the page) — geometric
+        // notes only: a text note's pin means its passage, never moves
+        if pin_movable && pin_resp.dragged() {
             let delta = pin_resp.drag_delta();
             let mut moved = self.fetch_annotation(&ann.id).unwrap_or_else(|| ann.clone());
             if let Anchor::PostIt { x, y, .. } = &mut moved.anchor {
@@ -2073,10 +2432,13 @@ impl Reader {
             let delta = grip_resp.drag_delta();
             let [uw, uh] = size_stored.unwrap_or([w, h_eff]);
             let mut moved = self.fetch_annotation(&ann.id).unwrap_or_else(|| ann.clone());
-            if let Anchor::PostIt { size, .. } = &mut moved.anchor {
-                let nw = (uw + delta.x).clamp(min_w, 520.0);
-                let nh = (uh + delta.y).clamp(min_h, 620.0);
-                *size = Some([nw, nh]);
+            match &mut moved.anchor {
+                Anchor::PostIt { size, .. } | Anchor::TextPin { size, .. } => {
+                    let nw = (uw + delta.x).clamp(min_w, 520.0);
+                    let nh = (uh + delta.y).clamp(min_h, 620.0);
+                    *size = Some([nw, nh]);
+                }
+                _ => {}
             }
             self.save_annotation(moved);
         }
@@ -2084,10 +2446,7 @@ impl Reader {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
         }
         if resp.double_clicked() && grip_resp.hovered() == false && !resp.dragged() {
-            self.editing = Some(EditingNote {
-                id: ann.id.clone(),
-                buf: ann.body.clone(),
-            });
+            self.editing = Some(EditingNote::fresh(ann.id.clone(), ann.body.clone()));
         }
     }
 
@@ -2108,15 +2467,22 @@ impl Reader {
         // No card. The note's color only shows in the connector + anchor dot.
         let ink = crate::theme::NOTE_CHALK;
         let thread = note_color_ui(&ann.color);
-        let Anchor::Margin { y } = ann.anchor else { return };
+        // a geometric note's dot keeps its stored height; a note born from
+        // words derives its dot from the line holding the passage's last
+        // word — and is snapped: that dot is not draggable
+        let (y_frac, snapped, span) = match ann.anchor {
+            Anchor::Margin { y } => (y, false, None),
+            Anchor::TextMargin { ref span } => (span.margin_y(), true, Some(span)),
+            _ => return,
+        };
 
         // the dot never moves; the solver may widen the wrap and slide the
         // box down the strip when boxes crowd — the thread stays attached
         let text_w = solved.map(|s| s.1).unwrap_or(strip.width() - 12.0);
         let box_top = solved
             .map(|s| s.0)
-            .unwrap_or_else(|| strip.top() + y * page_rect.height());
-        let y_screen = strip.top() + y * page_rect.height();
+            .unwrap_or_else(|| strip.top() + y_frac * page_rect.height());
+        let y_screen = strip.top() + y_frac * page_rect.height();
 
         // measure the text so the interaction area fits the handwriting
         let probe_text = if ann.body.is_empty() {
@@ -2155,13 +2521,27 @@ impl Reader {
         let dot_resp = ui.interact(dot_rect, dot_id, Sense::click_and_drag());
 
         // connector thread from page-edge anchor to the text — a pencil
-        // dotted trail, wobbling deterministically per note
-        let to = pos2(rect.left() - 6.0, rect.top() + 12.0);
+        // dotted trail, wobbling deterministically per note. For a text
+        // note the thread lands on the span's last word: the pin is the
+        // passage's end, and the mark beneath it does the pointing.
+        let to = match span {
+            Some(sp) => {
+                let [tx, ty] = sp.thread_end();
+                pos2(
+                    page_rect.min.x + tx * page_rect.width(),
+                    page_rect.min.y + ty * page_rect.height(),
+                )
+            }
+            None => pos2(rect.left() - 6.0, rect.top() + 12.0),
+        };
+        if let Some(sp) = span {
+            paint_text_mark(ui.painter(), page_rect, &sp.lines, true);
+        }
         let seed = egui::util::hash(ann.id.clone());
         links::hand_dashed_line(&ui.painter().clone(), anchor_pt, to, seed, crate::theme::CONNECTOR);
         let dot_radius = if dot_resp.hovered() || dot_resp.dragged() { 6.0 } else { 4.0 };
         ui.painter().circle_filled(anchor_pt, dot_radius, thread);
-        if dot_resp.hovered() || dot_resp.dragged() {
+        if !snapped && (dot_resp.hovered() || dot_resp.dragged()) {
             ui.painter().text(
                 pos2(anchor_pt.x - 8.0, anchor_pt.y - 14.0),
                 Align2::RIGHT_CENTER,
@@ -2173,6 +2553,7 @@ impl Reader {
 
         if self.editing.as_ref().map(|e| e.id == ann.id).unwrap_or(false) {
             let mut editing = self.editing.take().unwrap();
+            let fresh = editing.born.elapsed() < std::time::Duration::from_millis(350);
             let edit_id = egui::Id::unique(("edit-note", editing.id.clone()));
             // only a ghost outline marks the editing area — the words float
             ui.painter().rect_stroke(
@@ -2204,7 +2585,7 @@ impl Reader {
                 FontId::proportional(10.0),
                 Color32::from_rgb(140, 140, 145),
             );
-            if editor_should_commit(ui, &resp, rect) {
+            if editor_should_commit(ui, &resp, rect, fresh) {
                 let mut saved = self.fetch_annotation(&ann.id).unwrap_or_else(|| ann.clone());
                 saved.body = editing.buf.clone();
                 saved.updated_at = now_secs();
@@ -2239,14 +2620,14 @@ impl Reader {
             bars.push((ann.clone(), r));
 
         // vertical drag re-anchors the note height (card OR its anchor dot)
-        if resp.dragged() {
+        if !snapped && resp.dragged() {
             let mut moved = self.fetch_annotation(&ann.id).unwrap_or_else(|| ann.clone());
             if let Anchor::Margin { y } = &mut moved.anchor {
                 *y = (*y + resp.drag_delta().y / page_rect.height()).clamp(0.0, 1.0);
             }
             self.save_annotation(moved);
         }
-        if dot_resp.dragged() {
+        if !snapped && dot_resp.dragged() {
             let mut moved = self.fetch_annotation(&ann.id).unwrap_or_else(|| ann.clone());
             if let Anchor::Margin { y } = &mut moved.anchor {
                 *y = (*y + dot_resp.drag_delta().y / page_rect.height()).clamp(0.0, 1.0);
@@ -2254,10 +2635,7 @@ impl Reader {
             self.save_annotation(moved);
         }
         if resp.double_clicked() {
-            self.editing = Some(EditingNote {
-                id: ann.id.clone(),
-                buf: ann.body.clone(),
-            });
+            self.editing = Some(EditingNote::fresh(ann.id.clone(), ann.body.clone()));
         }
     }
 
@@ -2281,9 +2659,18 @@ impl Reader {
                 *card = None; // re-hug: hang beside its own new pin
                 *card_s = None;
             }
+            // a text note's duplicate keeps the same words — same
+            // passage, fresh note; only its card slot is lost
+            Anchor::TextPin { card, card_s, .. } => {
+                *card = None;
+                *card_s = None;
+            }
             Anchor::Margin { y } => {
                 *y = nudge_frac(*y, 0.055);
             }
+            // margins are snapped: the duplicate hangs beside the same
+            // line, the solver finds room for it
+            Anchor::TextMargin { .. } => {}
         }
         crate::store::with_store(&self.store, |s| s.insert_annotation(self.book.id, &dup)).ok();
         self.annotations.push(dup);
@@ -2351,10 +2738,7 @@ impl Reader {
             .on_hover_text("edit")
             .clicked()
         {
-            self.editing = Some(EditingNote {
-                id: ann.id.clone(),
-                buf: ann.body.clone(),
-            });
+            self.editing = Some(EditingNote::fresh(ann.id.clone(), ann.body.clone()));
         }
         if ui
             .put(cell(26.0), egui::Button::new("🔗").small())
@@ -2449,10 +2833,19 @@ impl Reader {
         let page = ann.page;
         match ann.anchor {
             Anchor::PostIt { x, y, .. } => (page, (y * 1000.0).round() as u32, (x * 1000.0).round() as u32),
+            Anchor::TextPin { ref span, .. } => {
+                let [px, py] = span.pin();
+                (page, (py * 1000.0).round() as u32, (px * 1000.0).round() as u32)
+            }
             Anchor::Margin { y } => (
                 page,
                 (y * 1000.0).round() as u32,
                 0, // margin strip sits beside the page's left edge
+            ),
+            Anchor::TextMargin { ref span } => (
+                page,
+                (span.margin_y() * 1000.0).round() as u32,
+                0,
             ),
         }
     }
@@ -2635,10 +3028,10 @@ impl Reader {
                 }
 
                 match ann.anchor {
-                    Anchor::PostIt { .. } => {
+                    Anchor::PostIt { .. } | Anchor::TextPin { .. } => {
                         self.sidebar_postit(ui, ann, tile_w);
                     }
-                    Anchor::Margin { .. } => {
+                    Anchor::Margin { .. } | Anchor::TextMargin { .. } => {
                         self.sidebar_margin(ui, ann, tile_w);
                     }
                 }
@@ -2814,10 +3207,7 @@ impl Reader {
                 // renaming from the strip takes you to the tab, where the
                 // same inline editor opens as on the page
                 self.go_to_page(flag.page);
-                self.editing = Some(EditingNote {
-                    id: flag.id.clone(),
-                    buf: flag.label.clone(),
-                });
+                self.editing = Some(EditingNote::fresh(flag.id.clone(), flag.label.clone()));
                 used_button = true;
             }
         }
@@ -2838,6 +3228,23 @@ impl Reader {
         let shadow = self.ensure_shadow(ui.ctx());
         let painter = ui.painter().clone();
 
+        // the typed excerpt slip above the handwriting: what the words
+        // said — the FULL passage, typewriter ink
+        let span_quote = match &ann.anchor {
+            crate::model::Anchor::TextPin { span, .. }
+            | crate::model::Anchor::TextMargin { span } => Some(span.quote.trim()),
+            _ => None,
+        };
+        let excerpt = span_quote
+            .filter(|q| !q.is_empty())
+            .map(|q| {
+                crate::theme::layout_typewriter(ui, q, w - pad - 18.0, Color32::from_rgb(72, 62, 52))
+            });
+        let excerpt_h = excerpt
+            .as_ref()
+            .map(|g| g.size().y + 7.0) // the slip and its hairline
+            .unwrap_or(0.0);
+
         // height from the ink, exactly like the desk resolves it
         let ink_h = if ann.body.trim().is_empty() {
             2.0 * pad + crate::theme::note_font().size * 2.0
@@ -2847,17 +3254,35 @@ impl Reader {
                 .y
                 + 2.0 * pad
         };
-        let h = ink_h.max(46.0);
+        let h = (ink_h + excerpt_h).max(46.0);
 
         let (rect, _resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
         let card = rect.intersect(rect.expand(0.0)); // full row = card
 
         paint_paper(&painter, card, egui::util::hash(ann.id.clone()), card_fill, &grain, &shadow, false);
 
+        // the excerpt slip: typewriter ink, hairline under; the whole
+        // passage is on the tile
+        if let Some(g) = &excerpt {
+            let at = card.min + vec2(pad + 14.0, pad - 2.0);
+            painter.galley(at, g.clone(), Color32::TRANSPARENT);
+            let hr_y = at.y + g.size().y + 3.0;
+            painter.rect_filled(
+                Rect::from_min_max(pos2(card.left() + pad, hr_y), pos2(card.right() - pad, hr_y + 1.0)),
+                CornerRadius::same(1),
+                Color32::from_black_alpha(40),
+            );
+            // the handwriting starts under the slip
+        }
+
         // text (wobble keeps the hand-placed feel, as on the desk)
         if ann.body.trim().is_empty() {
             painter.text(
-                card.center(),
+                egui::Rect::from_min_max(
+                    card.left_top() + vec2(0.0, excerpt_h),
+                    card.right_bottom(),
+                )
+                .center(),
                 Align2::CENTER_CENTER,
                 "empty note",
                 FontId::proportional(11.0),
@@ -2870,7 +3295,7 @@ impl Reader {
                 (egui::util::hash((ann.id.clone(), "iy")) % 7) as f32 - 3.0,
             );
             painter.galley(
-                card.min + vec2(pad, pad) + wob,
+                card.min + vec2(pad, pad) + vec2(0.0, excerpt_h) + wob,
                 g,
                 Color32::from_rgb(40, 40, 40),
             );
@@ -2920,6 +3345,21 @@ impl Reader {
     fn sidebar_margin(&mut self, ui: &mut Ui, ann: &Annotation, tile_w: f32) {
         let chalk = crate::theme::NOTE_CHALK;
         let w = tile_w.max(60.0);
+        // the typed excerpt slip on the charcoal tile, chalk-white — the
+        // FULL passage, no clipping
+        let span_quote = match &ann.anchor {
+            crate::model::Anchor::TextPin { span, .. }
+            | crate::model::Anchor::TextMargin { span } => Some(span.quote.trim()),
+            _ => None,
+        };
+        let excerpt = span_quote
+            .filter(|q| !q.is_empty())
+            .map(|q| crate::theme::layout_typewriter(ui, q, w - 20.0, chalk));
+        let excerpt_h = excerpt
+            .as_ref()
+            .map(|g| g.size().y + 6.0)
+            .unwrap_or(0.0);
+
         let ink_h = if ann.body.trim().is_empty() {
             42.0
         } else {
@@ -2928,15 +3368,28 @@ impl Reader {
                 .y
                 + 8.0
         };
-        let h = ink_h.max(42.0);
+        let h = (ink_h + excerpt_h).max(42.0);
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::click());
 
+        // the excerpt slip and its hairline, then the handwriting beneath.
+        // No hover widget: the whole passage is right there on the tile.
+        if let Some(g) = &excerpt {
+            let at = rect.min + vec2(14.0, 2.0);
+            ui.painter().galley(at, g.clone(), Color32::TRANSPARENT);
+            let hr_y = at.y + g.size().y + 2.0;
+            ui.painter().rect_filled(
+                Rect::from_min_max(pos2(rect.left() + 6.0, hr_y), pos2(rect.right() - 6.0, hr_y + 1.0)),
+                CornerRadius::same(1),
+                Color32::from_white_alpha(38),
+            );
+        }
+
         let g = crate::theme::layout_note(ui, ann.body.as_str(), w - 12.0, chalk);
-        ui.painter().galley(rect.min + vec2(6.0, 4.0), g, chalk);
+        ui.painter().galley(rect.min + vec2(6.0, 4.0 + excerpt_h), g, chalk);
 
         // the colored anchor dot hints the thread color on the desk
         ui.painter()
-            .circle_filled(pos2(rect.left() + 2.0, rect.top() + 8.0), 3.0, note_color_ui(&ann.color));
+            .circle_filled(pos2(rect.left() + 2.0, rect.top() + 8.0 + excerpt_h), 3.0, note_color_ui(&ann.color));
 
         let resp = ui.interact(
             rect,
@@ -3060,10 +3513,10 @@ fn ruler_page_marks(anns: &[Annotation]) -> (Vec<u32>, Vec<u32>) {
     let mut blues = std::collections::BTreeSet::new();
     for ann in anns {
         match ann.anchor {
-            Anchor::PostIt { .. } => {
+            Anchor::PostIt { .. } | Anchor::TextPin { .. } => {
                 reds.insert(ann.page);
             }
-            Anchor::Margin { .. } => {
+            Anchor::Margin { .. } | Anchor::TextMargin { .. } => {
                 blues.insert(ann.page);
             }
         }
@@ -3175,6 +3628,101 @@ mod retry_backoff_tests {
         assert_eq!(retry_backoff(2), std::time::Duration::from_secs(16));
         assert_eq!(retry_backoff(3), std::time::Duration::from_secs(30));
         assert_eq!(retry_backoff(7), std::time::Duration::from_secs(30));
+    }
+}
+
+/// Normalized pointer position inside a page rect, top-left origin 0..1.
+fn norm_page_pt(p: Pos2, page_rect: Rect) -> [f32; 2] {
+    [
+        ((p.x - page_rect.left()) / page_rect.width()).clamp(0.0, 1.0),
+        ((p.y - page_rect.top()) / page_rect.height()).clamp(0.0, 1.0),
+    ]
+}
+
+/// Which text lines a selection rectangle touches (normalized space: the
+/// boxes merely overlap the rect, in any direction).
+fn drag_lines(lines: &[crate::pdf::TextLine], rect: [f32; 4]) -> Vec<[f32; 4]> {
+    lines
+        .iter()
+        .filter(|l| {
+            let q = l.quad;
+            q[2] >= rect[0] && q[0] <= rect[2] && q[3] >= rect[1] && q[1] <= rect[3]
+        })
+        .map(|l| l.quad)
+        .collect()
+}
+
+/// The selection's per-line mapping patches: each touched line's quad
+/// clipped to the sweep box, so the worker's boundary probes hit exactly
+/// the characters the sweep crosses.
+fn selection_patches(lines: &[crate::pdf::TextLine], rect: [f32; 4]) -> Vec<[f32; 4]> {
+    drag_lines(lines, rect)
+        .iter()
+        .map(|q| {
+            [
+                q[0].max(rect[0]),
+                q[1].max(rect[1]),
+                q[2].min(rect[2]),
+                q[3].min(rect[3]),
+            ]
+        })
+        .collect()
+}
+
+/// The mark beneath a text-anchored note (or a live selection): a soft
+/// wash over the words and a chalk line under each line's edge. `armed`
+/// (a finished selection waiting for its note) reads a touch stronger.
+fn paint_text_mark(painter: &egui::Painter, page_rect: Rect, lines: &[[f32; 4]], armed: bool) {
+    let wash = if armed {
+        Color32::from_rgba_unmultiplied(255, 214, 165, 95)
+    } else {
+        Color32::from_rgba_unmultiplied(150, 185, 215, 60)
+    };
+    let chalk = Color32::from_white_alpha(if armed { 220 } else { 170 });
+    for l in lines {
+        let r = Rect::from_min_max(
+            pos2(
+                page_rect.min.x + l[0] * page_rect.width(),
+                page_rect.min.y + l[1] * page_rect.height(),
+            ),
+            pos2(
+                page_rect.min.x + l[2] * page_rect.width(),
+                page_rect.min.y + l[3] * page_rect.height(),
+            ),
+        );
+        painter.rect_filled(r, CornerRadius::same(2), wash);
+        painter.line_segment(
+            [pos2(r.left() + 1.0, r.bottom() - 1.5), pos2(r.right() - 1.0, r.bottom() - 1.5)],
+            Stroke::new(1.6, chalk),
+        );
+    }
+}
+
+/// A ring that fills clockwise from 12 o'clock up to `frac` — the loading
+/// cue on a cold page. A faint full ring beneath; egui has no arc
+/// primitive, so both rings are dense sampled points, as the spinner does.
+fn paint_fill_ring(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    frac: f32,
+    bg: Color32,
+    fg: Color32,
+) {
+    let ring = |span: f32, steps: usize, color: Color32, width: f32| {
+        let pts: Vec<Pos2> = (0..=steps)
+            .map(|i| {
+                let a = i as f32 / steps as f32 * span * std::f32::consts::TAU;
+                // start at 12 o'clock, sweep clockwise
+                center + radius * vec2(a.sin(), -a.cos())
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+    };
+    ring(1.0, 32, bg, 1.5);
+    if frac > 0.0 {
+        let steps = ((frac * 32.0).ceil() as usize).max(2);
+        ring(frac, steps, fg, 2.5);
     }
 }
 
@@ -3437,7 +3985,7 @@ fn paint_paper(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-fn editor_should_commit(ui: &Ui, resp: &egui::Response, rect: Rect) -> bool {
+fn editor_should_commit(ui: &Ui, resp: &egui::Response, rect: Rect, fresh: bool) -> bool {
     let escaped = ui.input(|i| i.key_pressed(Key::Escape));
     if escaped {
         return true;
@@ -3446,6 +3994,12 @@ fn editor_should_commit(ui: &Ui, resp: &egui::Response, rect: Rect) -> bool {
         return true;
     }
     let (released, pos) = ui.input(|i| (i.pointer.primary_released(), i.pointer.latest_pos()));
+    // the pass that opens an editor is the pass of the very click that
+    // opened it (a born-from-words note is created by one toolbar click);
+    // during the grace that release is creation, not "clicked away"
+    if fresh {
+        return false;
+    }
     released && matches!(pos, Some(p) if !rect.expand(12.0).contains(p))
 }
 
@@ -3461,15 +4015,28 @@ pub fn border_color_ui(name: &str) -> Color32 {
 }
 
 fn card_focus(ann: &Annotation, page_rect: Rect) -> Pos2 {
-    match ann.anchor {
-        Anchor::PostIt { x, y, .. } => pos2(
+    // (pin x, pin y, or the margin edge for marginalia)
+    let (fx, fy) = match ann.anchor {
+        Anchor::PostIt { x, y, .. } => (Some(x), Some(y)),
+        Anchor::TextPin { ref span, .. } => {
+            let [px, py] = span.pin();
+            (Some(px), Some(py))
+        }
+        Anchor::Margin { y } => {
+            (None, Some(y))
+        }
+        Anchor::TextMargin { ref span } => (None, Some(span.margin_y())),
+    };
+    match (fx, fy) {
+        (Some(x), Some(y)) => pos2(
             page_rect.min.x + x * page_rect.width(),
             page_rect.min.y + y * page_rect.height(),
         ),
-        Anchor::Margin { y } => pos2(
+        (None, Some(y)) => pos2(
             page_rect.min.x - 2.0,
             page_rect.min.y + y * page_rect.height(),
         ),
+        _ => page_rect.min,
     }
 }
 
@@ -3671,3 +4238,35 @@ mod flag_tests {
         assert_eq!(out[1], (7, [232, 74, 74]));
     }
 }
+
+#[cfg(test)]
+mod text_selection_tests {
+    use super::*;
+    use crate::pdf::TextLine;
+
+    fn line(quad: [f32; 4]) -> TextLine {
+        TextLine {
+            quad,
+            start: 0,
+            end: 1,
+        }
+    }
+
+    #[test]
+    fn a_drag_picks_the_lines_it_touches_in_reading_order() {
+        let lines = vec![
+            line([0.10, 0.10, 0.90, 0.14]),
+            line([0.10, 0.20, 0.90, 0.24]),
+            line([0.10, 0.30, 0.90, 0.34]),
+        ];
+        // a sweep across line two only
+        let got = drag_lines(&lines, [0.2, 0.18, 0.8, 0.26]);
+        assert_eq!(got, vec![[0.10, 0.20, 0.90, 0.24]]);
+        // grazes one and three (thin rect misses the middle)
+        let got = drag_lines(&lines, [0.0, 0.10, 1.0, 0.14]);
+        assert_eq!(got, vec![[0.10, 0.10, 0.90, 0.14]]);
+        // empty paper picks nothing
+        assert!(drag_lines(&lines, [0.0, 0.95, 1.0, 0.99]).is_empty());
+    }
+}
+

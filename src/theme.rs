@@ -95,6 +95,10 @@ pub fn paint_canvas(ui: &Ui) {
 pub const NOTE_FONT_FAMILY: &str = "rocksalt";
 /// Default on-note text size for the handwritten font.
 pub const NOTE_FONT_SIZE: f32 = 14.0;
+/// The typewriter face for typed excerpts (notes-strip quote slips).
+pub const TYPEWRITER_FONT_FAMILY: &str = "typewriter";
+pub const TYPEWRITER_FONT_SIZE: f32 = 11.5;
+pub const TYPEWRITER_LEADING: f32 = 14.5;
 
 /// A FontId for note text (handwritten).
 pub fn note_font() -> egui::FontId {
@@ -119,6 +123,18 @@ pub fn register_fonts(ctx: &egui::Context) {
         .entry(egui::FontFamily::Name(NOTE_FONT_FAMILY.into()))
         .or_default()
         .push("marginal-rocksalt".into());
+    // the typewriter: typed excerpt slips in the notes strip
+    fonts.font_data.insert(
+        "marginal-typewriter".into(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/SpecialElite-Regular.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Name(TYPEWRITER_FONT_FAMILY.into()))
+        .or_default()
+        .push("marginal-typewriter".into());
     ctx.set_fonts(fonts);
 }
 
@@ -139,10 +155,43 @@ pub fn layout_note(
     job.append(
         text,
         0.0,
-        egui::text::TextFormat {
+        egui::TextFormat {
             font_id: note_font(),
             color,
             line_height: Some(NOTE_LEADING),
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = wrap_width;
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// A FontId for the typewriter excerpt face.
+pub fn typewriter_font() -> egui::FontId {
+    egui::FontId::new(
+        TYPEWRITER_FONT_SIZE,
+        egui::FontFamily::Name(TYPEWRITER_FONT_FAMILY.into()),
+    )
+}
+
+/// A quote slip: the full passage, laid out in the typewriter face —
+/// no clipping: a note always shows the words it was born from, however
+/// long they run (the strip scrolls for the very long ones; the stored
+/// passage is capped at ~2000 chars).
+pub fn layout_typewriter(
+    ui: &egui::Ui,
+    text: &str,
+    wrap_width: f32,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: typewriter_font(),
+            color,
+            line_height: Some(TYPEWRITER_LEADING),
             ..Default::default()
         },
     );

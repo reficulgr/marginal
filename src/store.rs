@@ -67,7 +67,8 @@ impl Store {
                 mtime        INTEGER NOT NULL DEFAULT 0,
                 thumb        BLOB,
                 added_at     INTEGER NOT NULL DEFAULT 0,
-                last_opened  INTEGER NOT NULL DEFAULT 0
+                last_opened  INTEGER NOT NULL DEFAULT 0,
+                last_page    INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE TABLE IF NOT EXISTS annotations (
@@ -103,6 +104,19 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_flags_book ON flags(book_id, page);",
         )?;
+
+        // a books table from an earlier Marginal lacks the last-page memory
+        let had_last_page: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('books') WHERE name='last_page'",
+            [],
+            |r| r.get(0),
+        )?;
+        if had_last_page == 0 {
+            self.conn.execute(
+                "ALTER TABLE books ADD COLUMN last_page INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -280,6 +294,24 @@ impl Store {
         Ok(())
     }
 
+    /// Remember where the reader left off — reopening resumes there.
+    pub fn set_last_page(&self, id: i64, page: u32) -> Result<()> {
+        self.conn
+            .execute("UPDATE books SET last_page=?2 WHERE id=?1", params![id, page as i64])?;
+        Ok(())
+    }
+
+    pub fn last_page(&self, id: i64) -> Result<Option<u32>> {
+        let p: Option<i64> = self
+            .conn
+            .query_row("SELECT last_page FROM books WHERE id=?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap_or(None);
+        Ok(p.map(|v| v.max(1) as u32))
+    }
+
     // -- annotations ---------------------------------------------------------
 
     fn row_to_annotation(r: &Row) -> rusqlite::Result<Annotation> {
@@ -452,10 +484,7 @@ impl Store {
 }
 
 fn annotation_kind(a: &Anchor) -> &'static str {
-    match a {
-        Anchor::PostIt { .. } => "postit",
-        Anchor::Margin { .. } => "margin",
-    }
+    a.kind()
 }
 
 /// Internal helper: book + stored stat, used by scanning.
@@ -548,5 +577,44 @@ mod flag_store_tests {
         let left = store.flags_for_book(book).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, a.id);
+    }
+}
+
+#[cfg(test)]
+mod last_page_tests {
+    use super::*;
+
+    fn temp_store() -> (Store, i64) {
+        let dir = std::env::temp_dir().join(format!(
+            "marginal-page-test-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("test.db")).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO books (id, fingerprint, path, title, format, size_bytes, mtime)
+                 VALUES (1, 'fp-page-test', '/x', 'T', 'pdf', 0, 0)",
+                [],
+            )
+            .unwrap();
+        (store, 1)
+    }
+
+    #[test]
+    fn the_reader_remembers_its_page() {
+        let (store, book) = temp_store();
+        // a fresh book starts at the first page
+        assert_eq!(store.last_page(book).unwrap(), Some(1));
+        // a move persists and reads back
+        store.set_last_page(book, 33).unwrap();
+        assert_eq!(store.last_page(book).unwrap(), Some(33));
+        // nonsensical pages never enter the memory
+        store.set_last_page(book, 0).unwrap();
+        assert_eq!(store.last_page(book).unwrap(), Some(1));
+        // a book the store has never seen: nothing to remember
+        assert_eq!(store.last_page(99).unwrap(), None);
     }
 }
