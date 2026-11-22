@@ -137,6 +137,11 @@ impl eframe::App for MarginalApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // egui ships a browser-like global gui zoom on ctrl +/-/0
+        // (Options::zoom_with_keyboard) that rescales every widget via
+        // pixels_per_point. Marginal's pages have their own zoom life; the
+        // keys belong to the reader's + - Fit buttons, not the furniture.
+        ui.ctx().options_mut(|o| o.zoom_with_keyboard = false);
         // frame-time probe: measure THIS pass's actual work (not the idle
         // gap since the last pass!); ~90 passes per print. Every ~90 frames
         // print the rolling average and the worst pass, plus ppp (the
