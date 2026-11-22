@@ -539,8 +539,16 @@ impl Reader {
                 if ui.button("＋").clicked() {
                     self.zoom = (self.zoom * 1.15).min(4.0);
                 }
-                if ui.button("1:1").clicked() {
+                if ui
+                    .button("Fit")
+                    .on_hover_text("fit the page to the window, dead center")
+                    .clicked()
+                {
+                    // reset zoom AND drop the pan: fitting with a stale pan
+                    // offset parks the fitted page off-screen — the desk
+                    // reads as if the pages were lost entirely
                     self.zoom = 1.0;
+                    self.pan = Vec2::ZERO;
                 }
 
                 ui.separator();
