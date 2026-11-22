@@ -41,6 +41,14 @@ pub struct PageTex {
     pub last_used: std::time::Instant,
 }
 
+/// A page the worker could not render (or whose book file would not
+/// open): when it last failed and how many tries in a row.
+#[derive(Clone, Copy)]
+pub struct FailedRender {
+    pub at: std::time::Instant,
+    pub n: u32,
+}
+
 pub struct Reader {
     pub store: SharedStore,
     pub book: BookMeta,
@@ -66,10 +74,18 @@ pub struct Reader {
     /// chapter marks from the pdf outline: (1-based page, title)
     chapter_marks: Vec<(u32, String)>,
 
-    /// pages with a render job in flight, and the quality asked
-    render_pending: std::collections::HashMap<u32, u32>,
-    /// pages the worker could not render — never re-asked
-    render_failed: std::collections::HashSet<u32>,
+    /// wanted renders not yet sent: deduped per page (a lower quality
+    /// wish never downgrades a queued one), ordered by priority at send
+    render_waiting: Vec<(u32, u32)>,
+    /// jobs handed to the worker and not yet answered. The worker is
+    /// strictly serial (pdfium renders globally serialized), so one is
+    /// the pipe's depth — the backlog lives here in the UI, where the
+    /// priorities are known, instead of in a dumb FIFO channel.
+    render_sent: usize,
+    /// pages that failed to render (or whose book would not open), with the
+    /// time of the latest failure and how many failures in a row — the
+    /// backoff between auto-retries grows with the count
+    render_failed: std::collections::HashMap<u32, FailedRender>,
     /// the render worker channel (pdfium lives entirely off the UI thread)
     render_tx: Option<std::sync::mpsc::Sender<RenderJob>>,
     render_rx: Option<std::sync::mpsc::Receiver<RenderResult>>,
@@ -228,7 +244,8 @@ impl Reader {
             grain: Default::default(),
             shadow: None,
             chapter_marks: Vec::new(),
-            render_pending: Default::default(),
+            render_waiting: Vec::new(),
+            render_sent: 0,
             render_failed: Default::default(),
             render_tx: Some(render_tx),
             render_rx: Some(render_rx),
@@ -490,6 +507,14 @@ impl Reader {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("⚠").color(Color32::WHITE));
                         ui.label(egui::RichText::new(&err).color(Color32::WHITE));
+                        if ui.small_button("↻ retry").clicked() {
+                            // forget every failure: anything still broken
+                            // re-fails into the map starting at 4s, and the
+                            // rest just comes back — queued wishes survive
+                            // and pump the moment the worker is idle
+                            self.render_failed.clear();
+                            self.error = None;
+                        }
                         if ui.small_button("x").clicked() {
                             self.error = None;
                         }
@@ -1117,6 +1142,15 @@ impl Reader {
                 FontId::proportional(20.0),
                 Color32::from_rgb(120, 120, 120),
             );
+            if self.render_failed.contains_key(&page_no) {
+                ui.painter().text(
+                    page_rect.center() + vec2(0.0, 18.0),
+                    Align2::CENTER_CENTER,
+                    "↻ retrying",
+                    FontId::proportional(12.0),
+                    Color32::from_rgb(150, 145, 135),
+                );
+            }
         }
 
         // page interaction: armed hint + creation (space-pan suppresses clicks)
@@ -1657,6 +1691,11 @@ impl Reader {
         loop {
             let Ok(result) = rx.try_recv() else { break };
             repaint = true;
+            // Meta is the worker's hello, not an answer to a job; every job
+            // answer frees the pipe for the next wish
+            if !matches!(result, RenderResult::Meta(_)) {
+                self.render_sent = self.render_sent.saturating_sub(1);
+            }
             match result {
                 RenderResult::Meta(meta) => {
                     self.page_count = meta.page_count.max(1);
@@ -1685,7 +1724,9 @@ impl Reader {
                             last_used: std::time::Instant::now(),
                         },
                     );
-                    self.render_pending.remove(&page);
+                    // a success clears the failure memory: the next failure
+                    // starts the backoff ladder from 4s again
+                    self.render_failed.remove(&page);
                     // Evict the least-recently-*shown* page: the desk touches
                     // every visible sheet each frame, so a page on screen can
                     // never be the victim. The old pick — the first key in the
@@ -1704,42 +1745,88 @@ impl Reader {
                     }
                 }
                 RenderResult::Failed { page, open_failed } => {
-                    self.render_pending.remove(&page);
-                    if open_failed {
-                        if self.error.is_none() {
-                            self.error =
-                                Some("could not open the book file".into());
+                    // mark the page failed — open failures take the same
+                    // gentle retry ladder as render failures, so a missing
+                    // or not-yet-finished-copy file pace its re-attempts
+                    // instead of being hammered every frame
+                    let now = std::time::Instant::now();
+                    match self.render_failed.entry(page) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            let f = e.get_mut();
+                            f.at = now;
+                            f.n += 1;
                         }
-                    } else {
-                        self.render_failed.insert(page);
-                        if self.error.is_none() {
-                            self.error = Some(format!("could not render page {page}"));
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(FailedRender { at: now, n: 0 });
                         }
+                    }
+                    if self.error.is_none() {
+                        self.error = Some(if open_failed {
+                            "could not open the book file".into()
+                        } else {
+                            format!("could not render page {page}")
+                        });
                     }
                 }
             }
         }
+        // a drained pipe always wants the next wish queued — fresh
+        // requests during the drain pump themselves already
+        self.pump_renders();
         if repaint {
             ctx.request_repaint();
         }
     }
 
-    /// Ask the worker for `page` at `quality`, deduped: an in-flight job at
-    /// equal or higher quality is never re-sent, and failed pages are
-    /// never asked again.
+    /// Ask the worker for `page` at `quality`. The wish joins the UI-side
+    /// queue (deduped per page: a lower quality never downgrades a queued
+    /// one) and the queue pumps one job at a time into the serial worker.
+    /// A failed page is only wished again after its quiet window
+    /// (retry_backoff, growing with the page's consecutive failures).
     fn request_render(&mut self, page: u32, quality: u32) {
-        if self.render_failed.contains(&page) {
+        if let Some(f) = self.render_failed.get(&page) {
+            if std::time::Instant::now().duration_since(f.at) < retry_backoff(f.n) {
+                return; // inside the quiet window
+            }
+            // the window has passed: forget the failure so the job
+            // goes out — another failure re-enters the map with n + 1
+            self.render_failed.remove(&page);
+        }
+        merge_wish(&mut self.render_waiting, page, quality);
+        self.pump_renders();
+    }
+
+    /// Hand the worker at most one job: it rasterizes strictly serially
+    /// (a global pdfium mutex), so each answer — not the mpsc FIFO —
+    /// decides what's next. Priority: the sheets on screen first. Wishes
+    /// for pages flipped past survive in the queue and run when nothing
+    /// visible wants work; nothing visible ever queues behind them.
+    fn pump_renders(&mut self) {
+        if self.render_sent > 0 {
+            return; // the worker is busy; the next answer pumps again
+        }
+        let visible = self.visible_pages();
+        let Some(idx) = next_waiting_index(&self.render_waiting, &visible) else {
             return;
-        }
-        let pending_q = self.render_pending.get(&page).copied().unwrap_or(0);
-        let Some(wanted) = request_wants(pending_q, quality) else { return };
+        };
+        let (page, quality) = self.render_waiting.remove(idx);
         if let Some(tx) = &self.render_tx {
-            let _ = tx.send(RenderJob {
-                page,
-                quality: wanted,
-            });
-            self.render_pending.insert(page, wanted);
+            let _ = tx.send(RenderJob { page, quality });
+            self.render_sent += 1;
         }
+    }
+
+    /// The pages whose sheets the desk draws right now.
+    fn visible_pages(&self) -> Vec<u32> {
+        let (left, right) = self.spread_pair();
+        let mut visible = Vec::new();
+        if let Some(l) = left {
+            visible.push(l);
+        }
+        if let Some(r) = right {
+            visible.push(r);
+        }
+        visible
     }
 
     // ==================================================================
@@ -3028,13 +3115,66 @@ fn flag_station_x(page: u32, page_count: u32, sheet_w: f32, cw: f32, k: usize) -
 }
 
 /// Dedup rule for render requests: `pending_q` is already in flight,
-/// `target_q` is wanted now. Return the quality to actually ask for —
-/// None when the wish is covered or would downgrade an in-flight job.
-fn request_wants(pending_q: u32, target_q: u32) -> Option<u32> {
-    if target_q <= pending_q {
-        None
-    } else {
-        Some(target_q)
+/// Merge a new wish into the waiting queue: one entry per page, the
+/// highest quality wins (upgrades take, downgrades never erase a queued
+/// wish), fresh pages append in arrival order.
+fn merge_wish(waiting: &mut Vec<(u32, u32)>, page: u32, quality: u32) {
+    match waiting.iter_mut().find(|(p, _)| *p == page) {
+        Some(entry) => {
+            if entry.1 < quality {
+                entry.1 = quality;
+            }
+        }
+        None => waiting.push((page, quality)),
+    }
+}
+
+/// Which waiting wish to send next: the first for a page on screen, else
+/// the oldest. Wishes for pages flipped past drain only when nothing
+/// visible wants work — and nothing visible ever queues behind them.
+fn next_waiting_index(waiting: &[(u32, u32)], visible: &[u32]) -> Option<usize> {
+    if waiting.is_empty() {
+        return None;
+    }
+    waiting
+        .iter()
+        .position(|(p, _)| visible.contains(p))
+        .or(Some(0))
+}
+
+/// Quiet window before a failed page is asked again: 4s doubling with
+/// each consecutive failure, capped at 30s. A success clears the memory;
+/// the error toast's ↻ button clears every window at once.
+fn retry_backoff(n: u32) -> std::time::Duration {
+    std::time::Duration::from_secs_f32((4.0 * 2f32.powi(n.min(4) as i32)).min(30.0))
+}
+
+#[cfg(test)]
+mod render_queue_tests {
+    use super::*;
+
+    #[test]
+    fn visible_pages_jump_the_queue() {
+        let waiting = vec![(40, 1750), (41, 1750), (3, 520)];
+        // the page in view is picked immediately…
+        assert_eq!(next_waiting_index(&waiting, &[3]), Some(2));
+        assert_eq!(next_waiting_index(&waiting, &[41]), Some(1));
+        // …nothing visible: the oldest wish drains, never blocks
+        assert_eq!(next_waiting_index(&waiting, &[7]), Some(0));
+        assert_eq!(next_waiting_index(&[], &[1]), None);
+    }
+}
+
+#[cfg(test)]
+mod retry_backoff_tests {
+    use super::*;
+    #[test]
+    fn doubles_then_caps() {
+        assert_eq!(retry_backoff(0), std::time::Duration::from_secs(4));
+        assert_eq!(retry_backoff(1), std::time::Duration::from_secs(8));
+        assert_eq!(retry_backoff(2), std::time::Duration::from_secs(16));
+        assert_eq!(retry_backoff(3), std::time::Duration::from_secs(30));
+        assert_eq!(retry_backoff(7), std::time::Duration::from_secs(30));
     }
 }
 
@@ -3475,14 +3615,18 @@ mod flag_tests {
 
     #[test]
     fn render_requests_dedupe() {
-        // a cold ask goes out as-is
-        assert_eq!(request_wants(0, 520), Some(520));
-        assert_eq!(request_wants(0, 2000), Some(2000));
-        // a full-quality job already flying covers a preview ask
-        assert_eq!(request_wants(2000, 520), None);
-        assert_eq!(request_wants(2000, 2000), None);
-        // a preview flying upgrades to full when asked
-        assert_eq!(request_wants(520, 2000), Some(2000));
+        // a fresh wish queues as-is; a duplicate never downgrades; an
+        // upgrade grows the wish in place; the list stays page-unique
+        let mut q = Vec::new();
+        merge_wish(&mut q, 5, 520);
+        merge_wish(&mut q, 5, 2000);
+        merge_wish(&mut q, 7, 520);
+        assert_eq!(q, vec![(5, 2000), (7, 520)]);
+        merge_wish(&mut q, 5, 520); // downgrade refused
+        merge_wish(&mut q, 7, 2000);
+        assert_eq!(q, vec![(5, 2000), (7, 2000)]);
+        merge_wish(&mut q, 9, 520);
+        assert_eq!(q.len(), 3);
     }
 
     #[test]

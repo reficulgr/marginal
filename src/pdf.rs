@@ -89,16 +89,22 @@ pub fn spawn_render_worker(
             while let Ok(job) = job_rx.recv() {
                 if doc.is_none() {
                     doc = OpenDoc::open(&path).ok();
-                    let meta = doc.as_ref().and_then(|d| d.info().ok());
-                    let _ = done_tx.send(match meta {
-                        Some(m) => RenderResult::Meta(m),
-                        None => RenderResult::Failed {
-                            page: 0,
-                            open_failed: true,
-                        },
-                    });
+                    if let Some(d) = doc.as_ref() {
+                        if let Ok(info) = d.info() {
+                            let _ = done_tx.send(RenderResult::Meta(info));
+                        }
+                    }
                     if doc.is_none() {
-                        continue; // the book is broken; later jobs drop
+                        // the file would not open — answer this job and let
+                        // the reader's backoff pace the next attempt. The
+                        // file may appear (mid-copy, slow mount, wrong
+                        // name); a later open recovers the whole book, and
+                        // every job always gets an answer.
+                        let _ = done_tx.send(RenderResult::Failed {
+                            page: job.page,
+                            open_failed: true,
+                        });
+                        continue;
                     }
                 }
                 let page = job.page.saturating_sub(1);
