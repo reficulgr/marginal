@@ -21,6 +21,13 @@ that lives *around* the text:
   mapping is precise — the sweep is refined into one clipped patch per
   touched text line — and a superseded answer is refused on arrival, so a
   stale selection can never anchor a note.
+- **Selection handles** (since v0.6) — the mobile phones' selection: after a
+  sweep, a small red droplet hangs under the passage's first word and another
+  under its last, and each one drags. Pull an end and the words, the underline
+  and the quote follow the pointer — across lines, never crossing the twin.
+  Hovering a saved note's words reveals the same handles: drag an end and let
+  go to move the note's passage in place (the store writes on release, Esc
+  reverts).
 - **External pages** (since v0.5) — link a page of *another* book to any spot
   or to any selected passage. The 🔗 arm opens the picker: the searchable
   library, a page stepper clamped to the book's length, and the chosen page
@@ -165,6 +172,30 @@ a fallback.
   Special Elite typewriter slips)
 - `app.rs`, `library.rs`, `reader.rs`, `links.rs` — the egui app itself
 - `src/bin/textprobe.rs` — a text-layer probe for debugging selections
+- `src/bin/marginal-mcp.rs` — `marginal-mcp`: a read-only MCP server so
+  agents (OpenCode et al.) can read your books' words and your notes
+
+## Agents: reading your library over MCP (marginal-mcp)
+
+`install.sh` also installs `marginal-mcp`, a hand-rolled, stdio-only MCP
+server (JSON-RPC on serde_json, no SDK). It opens the same library
+database **read-only** and the PDFs themselves through pdfium, so it runs
+alongside the app or without it, and writes nothing anywhere. Point an
+MCP host at it, e.g. OpenCode:
+
+```sh
+opencode mcp add marginal --global -- marginal-mcp
+```
+
+Six tools: `list_books`, `book_notes` (bookmarks + notes + connections +
+incoming pointers, in reading order), `search_notes` (bodies and quoted
+passages), `page_text`, `page_range` (≤100 pages, capped), and
+`search_text` (page + line + context per hit). The `book` argument takes
+a fingerprint, a title fragment, or the numeric id; ambiguous titles
+answer with the candidate list. Text tools need the pdfium engine the
+app already installed; notes tools work without it. Output sizes are
+capped and truncation is flagged, so an agent can always re-request in
+smaller slices.
 
 Tests: `cargo test` (unit tests, a headless font/layout smoke test, and a
 headless egui interaction harness in `tests/postit_flow.rs`).
@@ -179,6 +210,7 @@ headless egui interaction harness in `tests/postit_flow.rs`).
 - [x] M6 — the ruler: 2% ticks, chapter skeleton, scrub navigation
 - [x] M7 — notes born from the book's own words (v0.4)
 - [x] M8 — external pages: link notes, page photos, clones with memory, pointed-here (v0.5)
+- [x] M9 — selection handles: mobile-style droplet ends on fresh and stored spans (v0.6)
 - [ ] EPUB/MOBI renderers
 - [ ] cross-library graph view
 - [ ] exported "stamped" PDF copy

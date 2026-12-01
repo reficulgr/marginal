@@ -573,6 +573,118 @@ impl Store {
         Ok(())
     }
 
+    // -- read-only access (the MCP server, marginal-mcp) ---------------------
+
+    /// A SQL-level read-only store for tools that only read: full file
+    /// access, so WAL coexists with a live app; busy-waits politely instead
+    /// of failing on lock contention; never runs the migration. An absent
+    /// database is an error — reading must not conjure one.
+    #[allow(dead_code)] // marginal-mcp's opening
+    pub fn open_read_only(path: &Path) -> Result<Store> {
+        if !path.exists() {
+            anyhow::bail!(
+                "no library database at {} — open Marginal once, then retry",
+                path.display()
+            );
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening database at {} (read-only)", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(2000))?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(Store { conn })
+    }
+
+    #[allow(dead_code)] // marginal-mcp's opening
+    pub fn open_read_only_default() -> Result<Store> {
+        Self::open_read_only(&data_dir().join("marginal.db"))
+    }
+
+    /// Notes by substring across the whole library — the body and the
+    /// quoted passage (which lives inside the anchor JSON). Most recently
+    /// touched first, capped.
+    #[allow(dead_code)] // marginal-mcp's search
+    pub fn search_annotations(
+        &self,
+        q: &str,
+        limit: usize,
+    ) -> Result<Vec<(Annotation, String, String)>> {
+        let esc = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let like = format!("%{esc}%");
+        let mut stmt = self.conn.prepare(
+            "SELECT a.anchor, a.id, a.page, a.body, a.color, a.created_at, a.updated_at,
+                    b.fingerprint, COALESCE(b.title, '')
+             FROM annotations a JOIN books b ON b.id = a.book_id
+             WHERE a.body LIKE ?1 ESCAPE '\\' OR a.anchor LIKE ?1 ESCAPE '\\'
+             ORDER BY a.updated_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![like, limit as i64], |r| {
+            let anchor: crate::model::Anchor =
+                serde_json::from_str(&r.get::<_, String>(0)?).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+            Ok((
+                Annotation {
+                    id: r.get(1)?,
+                    page: r.get::<_, i64>(2)? as u32,
+                    anchor,
+                    body: r.get(3)?,
+                    color: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                },
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// (book_id, note count) for every book that has notes.
+    #[allow(dead_code)] // marginal-mcp's counts
+    pub fn notes_per_book(&self) -> Result<Vec<(i64, i64)>> {
+        let mut stmt =
+            self.conn
+                .prepare("SELECT book_id, COUNT(*) FROM annotations GROUP BY book_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Where the given annotations live — (id → fingerprint, title, page).
+    /// Link targets resolve into real, jumpable places through this.
+    #[allow(dead_code)] // marginal-mcp's link resolution
+    pub fn annotations_homes(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, (String, String, u32)>> {
+        let mut out = std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, b.fingerprint, COALESCE(b.title, ''), a.page
+             FROM annotations a JOIN books b ON b.id = a.book_id WHERE a.id = ?1",
+        )?;
+        for id in ids {
+            if out.contains_key(id) {
+                continue;
+            }
+            let home = stmt
+                .query_row(params![id], |r| {
+                    Ok((
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? as u32,
+                    ))
+                })
+                .optional()?;
+            if let Some(h) = home {
+                out.insert(id.clone(), h);
+            }
+        }
+        Ok(out)
+    }
+
     /// All links originating from annotations of a book: (annotation_id, link_id, target).
     pub fn links_of_book(&self, book_id: i64) -> Result<Vec<(String, String, LinkTarget)>> {
         let mut stmt = self.conn.prepare(
@@ -736,7 +848,6 @@ mod last_page_tests {
 
 #[cfg(test)]
 mod ext_note_tests {
-    use super::*;
 
     /// An external-page note persists end to end: insert with the new
     /// anchor kinds, read back identical (the anchor column is the serde

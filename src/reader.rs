@@ -14,7 +14,7 @@ use egui::epaint::TextShape;
 
 use crate::links::{self, LinkDialog};
 use crate::model::*;
-use crate::pdf::{DocInfo, RenderJob, RenderResult, spawn_render_worker};
+use crate::pdf::{DocInfo, MappedSpan, RenderJob, RenderResult, spawn_render_worker};
 use crate::store::SharedStore;
 
 const MARGIN_STRIP_W: f32 = 250.0;
@@ -164,6 +164,13 @@ pub struct Reader {
     /// an arm button clicked while the mapping was still in flight —
     /// fulfilled the moment the answer lands
     await_arm: Option<ArmMode>,
+    /// a mobile-style selection-handle drag: pulling one end of a mapped
+    /// passage — either the fresh selection before its note is born, or
+    /// a stored note's span afterwards (adjusting the note in place)
+    span_drag: Option<SpanDrag>,
+    /// the request number of the newest Span job sent: lagging pointer
+    /// frames answer a request no longer alive and are refused on arrival
+    span_req: u64,
     /// the render worker channel (pdfium lives entirely off the UI thread)
     render_tx: Option<std::sync::mpsc::Sender<RenderJob>>,
     render_rx: Option<std::sync::mpsc::Receiver<RenderResult>>,
@@ -196,6 +203,10 @@ pub struct Reader {
     last_flag_color: String,
     /// notes sidebar: every note & marginalia in book order, plus connections
     show_notes_panel: bool,
+    /// a just-born note's wish: the strip should center on the newcomer.
+    /// Set at birth only when the strip is open, consumed whenever the
+    /// newborn's tile is next laid out — never for clicks or reloads.
+    strip_focus: Option<crate::model::AnnotationId>,
     /// fresh bottom edge of the toolbar — the film anchors below it
     toolbar_bottom: f32,
     error: Option<String>,
@@ -361,6 +372,8 @@ impl Reader {
             mapped: None,
             map_pending: None,
             await_arm: None,
+            span_drag: None,
+            span_req: 0,
             render_tx: Some(render_tx),
             render_rx: Some(render_rx),
             armed: None,
@@ -376,6 +389,7 @@ impl Reader {
             flags,
             last_flag_color: "red".into(),
             show_notes_panel: false,
+            strip_focus: None,
             toolbar_bottom: 0.0,
             error: None,
             toast_out: None,
@@ -663,11 +677,19 @@ impl Reader {
                 // the link picker eats Esc first: it closes and drops its
                 // held words/spot quietly — nothing else was opened yet
                 if self.link_pick.take().is_none() {
-                    self.select_drag = None;
-                    self.selection = None;
-                    self.mapped = None;
-                    self.map_pending = None;
-                    self.await_arm = None;
+                    // a handle drag over a stored note reverts quietly (the
+                    // preview never reached the store); a creation drag
+                    // drops together with the whole selection
+                    if matches!(self.span_drag, Some(SpanDrag::Note { .. })) {
+                        self.span_drag = None;
+                    } else {
+                        self.select_drag = None;
+                        self.selection = None;
+                        self.mapped = None;
+                        self.map_pending = None;
+                        self.await_arm = None;
+                        self.span_drag = None;
+                    }
                 }
             }
         }
@@ -685,6 +707,7 @@ impl Reader {
             self.mapped = None;
             self.map_pending = None;
             self.await_arm = None;
+            self.span_drag = None;
         }
 
         // error toast (bottom strip)
@@ -768,11 +791,13 @@ impl Reader {
                 if ui
                     .button(if self.armed == Some(ArmMode::PostIt) {
                         "📌 click page…"
-                    } else if self.selection.is_some() {
-                        "📌 note the words"
                     } else {
                         "📌 Post-it"
                     })
+                    // the label never mutates to an instruction: with words
+                    // held the click births the note from the selection —
+                    // said in the hover, never by re-writing the name
+                    .on_hover_text("with words held: note born from the selection")
                     .clicked()
                 {
                     self.arm_or_text_note(ArmMode::PostIt);
@@ -780,11 +805,10 @@ impl Reader {
                 if ui
                     .button(if self.armed == Some(ArmMode::Margin) {
                         "🗒 click page…"
-                    } else if self.selection.is_some() {
-                        "🗒 note the words"
                     } else {
                         "🗒 Marginalia"
                     })
+                    .on_hover_text("with words held: note born from the selection")
                     .clicked()
                 {
                     self.arm_or_text_note(ArmMode::Margin);
@@ -809,14 +833,12 @@ impl Reader {
                         "🔗 picking…"
                     } else if self.armed == Some(ArmMode::Link) {
                         "🔗 click page…"
-                    } else if self.selection.is_some() {
-                        "🔗 link the words"
                     } else {
                         "🔗 Ext. page"
                     })
                     .on_hover_text(
-                        "external page: pin another library book's page here — on a point, \
-                         or on the selected words. Clicking the card jumps to that page.",
+                        "with words held: the selection anchors the link. else pin another \
+                         library book's page here — clicking the card jumps to that page.",
                     )
                     .clicked()
                 {
@@ -1283,10 +1305,17 @@ impl Reader {
             links::show_dialog(ui.ctx(), self.store.clone(), &mut dialog);
             if !dialog.open {
                 if let Some((src, target)) = dialog.result.take() {
-                    if let Err(e) = crate::store::with_store(&self.store, |s| {
+                    let res = crate::store::with_store(&self.store, |s| {
                         s.insert_link(&src, &target)
-                    }) {
+                    });
+                    if let Err(e) = res {
                         self.error = Some(format!("could not add the link: {e:#}"));
+                    } else if self.show_notes_panel {
+                        // strictly on birth: the connection itself has no
+                        // tile — the strip centers on the source note the
+                        // new link row rides beneath
+                        self.scroll_trace(format!("birth: wish set id={} kind=connection", src));
+                        self.strip_focus = Some(src);
                     }
                 } else {
                     self.link_dialog = Some(dialog);
@@ -1420,6 +1449,20 @@ impl Reader {
             }
         }
 
+        // selection handles: creation offers its ends always (a sweep is a
+        // deliberate act — nudging costs nothing extra); a stored text
+        // note's words offer theirs while the pointer rides them
+        let reveal = self.handle_reveal(page_no, page_anns, page_rect, pointer_now, allow_clicks);
+        if let Some(rv) = &reveal {
+            paint_reveal(ui, page_rect, rv);
+            if rv.grab.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if rv.dragging.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+        }
+
         // page interaction: armed hint + creation, PLUS text selection —
         // a left drag over plain paper sweeps the words beneath it (cards
         // and dots sit above and keep their own responses: hit-testing
@@ -1452,8 +1495,18 @@ impl Reader {
         if !has_lines && resp.hovered() && allow_clicks {
             self.request_text(page_no);
         }
+        // a live handle drag on this page keeps the rest of the page
+        // interaction quiet: moving refines, release settles
+        let span_drag_here =
+            self.span_drag.as_ref().map(|d| d.page()).unwrap_or(u32::MAX) == page_no;
         if allow_clicks && resp.drag_started() {
-            if has_lines {
+            // a droplet grab outranks a sweep: pulling an end refines the
+            // words instead of starting the search over
+            if let Some((grab, front)) =
+                reveal.as_ref().and_then(|rv| rv.grab.as_ref().map(|(g, f)| (g.clone(), *f)))
+            {
+                self.begin_span_drag(page_no, grab, front, resp.hover_pos(), page_rect);
+            } else if has_lines {
                 if let Some(p) = resp.hover_pos() {
                     self.select_drag = Some((page_no, norm_page_pt(p, page_rect)));
                     self.selection = None;
@@ -1462,6 +1515,7 @@ impl Reader {
             }
         } else if allow_clicks
             && resp.drag_stopped()
+            && !span_drag_here
             && self.select_drag.as_ref().map(|(pg, _)| *pg) == Some(page_no)
         {
             let start = self.select_drag.take().map(|(_, s)| s).unwrap_or([0.0, 0.0]);
@@ -1485,7 +1539,7 @@ impl Reader {
                     ui.ctx().request_repaint();
                 }
             }
-        } else if allow_clicks && resp.clicked() {
+        } else if allow_clicks && resp.clicked() && !span_drag_here {
             if self.select_drag.take().is_some()
                 || self.selection.take().is_some()
                 || self.mapped.take().is_some()
@@ -1493,6 +1547,54 @@ impl Reader {
                 self.await_arm = None;
             } else if let Some(p) = resp.hover_pos() {
                 self.on_page_clicked(p, page_rect, page_no, postit_min);
+            }
+        }
+
+        // right-click on held words: the quick-create menu (paper only —
+        // cards and dots are later widgets and keep their own menus). Mid-
+        // sweep or under a live handle drag there is nothing to offer.
+        if allow_clicks
+            && !span_drag_here
+            && self.selection.as_ref().map(|(p, _)| *p) == Some(page_no)
+        {
+            self.passage_context_menu(&resp);
+        }
+
+        // a live handle drag rides this page: the pointer's position asks
+        // the worker for the nearest boundary against the standing range,
+        // and release settles — a stored note then commits its adjusted
+        // span in place
+        if self.span_drag.as_ref().map(|d| d.page()) == Some(page_no) {
+            if allow_clicks && resp.dragged() {
+                let args = match self.span_drag.as_ref() {
+                    Some(SpanDrag::Create { front, .. }) => self
+                        .mapped
+                        .as_ref()
+                        .filter(|(pg, _)| *pg == page_no)
+                        .map(|(_, s)| (*front, s.start, s.end)),
+                    Some(SpanDrag::Note { front, preview, .. }) => {
+                        Some((*front, preview.start, preview.end))
+                    }
+                    _ => None,
+                };
+                let pos = resp
+                    .interact_pointer_pos()
+                    .or_else(|| resp.hover_pos())
+                    .map(|p| norm_page_pt(p, page_rect));
+                if let (Some((front, first, last)), Some(pos)) = (args, pos) {
+                    self.request_span(page_no, pos, front, first, last);
+                }
+                ui.ctx().request_repaint();
+            }
+            if resp.drag_stopped() {
+                match self.span_drag.take() {
+                    Some(SpanDrag::Create { .. }) => {} // the range already stands
+                    Some(SpanDrag::Note { id, orig, preview, .. }) => {
+                        self.commit_note_span(&id, &orig, &preview);
+                    }
+                    None => {}
+                }
+                ui.ctx().request_repaint();
             }
         }
 
@@ -2238,11 +2340,20 @@ impl Reader {
                     self.page_lines.insert(page, lines);
                 }
                 RenderResult::Mapped { page, rect, span } => {
-                    // stale answers (a superseded selection) are refused
-                    if self.map_pending != Some((page, rect)) {
+                    // the marker is consumed either way — refusal by page
+                    // state below decides, so a refused answer can never
+                    // linger as an old wish to be answered again later
+                    if self.map_pending == Some((page, rect)) {
+                        self.map_pending = None;
+                    }
+                    // stale answers (a superseded selection) are refused;
+                    // so are answers to a sweep whose ends a handle drag
+                    // has already taken over — the drag sends Span jobs
+                    if self.selection.as_ref().map(|(p, _)| *p) != Some(page)
+                        || self.span_drag.as_ref().map(|d| d.page()) == Some(page)
+                    {
                         continue;
                     }
-                    self.map_pending = None;
                     if self.selection.as_ref().map(|(p, _)| *p) == Some(page) {
                         self.mapped = span.map(|s| (page, s));
                         // an arm button clicked while the words were still
@@ -2258,6 +2369,9 @@ impl Reader {
                             }
                         }
                     }
+                }
+                RenderResult::SpanMapped { page, req, span } => {
+                    self.apply_span_answer(page, req, span);
                 }
             }
         }
@@ -2359,6 +2473,242 @@ impl Reader {
         }
     }
 
+    // ----------------------------------------------------------------
+    // Selection handles: mobile-style droplets at a passage's ends
+    // ----------------------------------------------------------------
+
+    /// What the handles show on this page: creation first — the standing
+    /// selection's mapped ends carry their droplets always, so nudging
+    /// costs nothing extra — else a stored text note whose words the
+    /// pointer rides. `Reveal.grab` says what a grab would begin.
+    fn handle_reveal(
+        &self,
+        page_no: u32,
+        page_anns: &[Annotation],
+        page_rect: Rect,
+        pointer: Option<Pos2>,
+        allow: bool,
+    ) -> Option<Reveal> {
+        if !allow {
+            return None;
+        }
+        let np = pointer.map(|p| norm_page_pt(p, page_rect));
+
+        // creation first: the fresh selection's ends are on offer until
+        // its note is born, hovered or not
+        let standing = self
+            .selection
+            .as_ref()
+            .filter(|(p, _)| *p == page_no)
+            .and_then(|_| self.mapped.as_ref().filter(|(p, _)| *p == page_no));
+        if let Some((_, span)) = standing {
+            let mut rv = Reveal {
+                display: crate::model::TextSpan {
+                    start: span.start,
+                    end: span.end,
+                    lines: span.lines.clone(),
+                    quote: span.quote.clone(),
+                },
+                grab: None,
+                dragging: None,
+                note_mark: false,
+            };
+            match &self.span_drag {
+                Some(SpanDrag::Create { page, front, pointer, .. }) if *page == page_no => {
+                    rv.dragging = Some((*front, *pointer));
+                }
+                _ => {
+                    rv.grab = np
+                        .and_then(|p| droplet_grab_from(&span.lines, page_rect, p))
+                        .map(|front| (Grab::Create, front));
+                }
+            }
+            return Some(rv);
+        }
+        if self.select_drag.as_ref().map(|(p, _)| *p) == Some(page_no) {
+            return None; // a sweep is finding its own words
+        }
+        // stored text notes: the mark and its handles appear while the
+        // pointer rides the passage — or one of its ends is mid-drag
+        for ann in page_anns {
+            let stored = match &ann.anchor {
+                Anchor::TextPin { span, .. }
+                | Anchor::TextMargin { span, .. }
+                | Anchor::ExtTextPin { span, .. } => span,
+                _ => continue,
+            };
+            if let Some(SpanDrag::Note { id, page, front, pointer, preview, .. }) = &self.span_drag
+            {
+                if *page == page_no && id == &ann.id {
+                    return Some(Reveal {
+                        display: preview.clone(),
+                        grab: None,
+                        dragging: Some((*front, *pointer)),
+                        note_mark: !matches!(ann.anchor, Anchor::TextMargin { .. }),
+                    });
+                }
+            }
+            let Some(p) = np else { continue };
+            if self.editing.as_ref().map(|e| e.id == ann.id).unwrap_or(false) {
+                continue; // the note is being typed; its ghost is up
+            }
+            // the pointer rides the passage's block (a hair of grace), or
+            // one of its floating handles — the bulbs reach above the block
+            let u = stored.union();
+            let (pad_x, pad_y) =
+                (5.0 / page_rect.width().max(1.0), 5.0 / page_rect.height().max(1.0));
+            let inside = u[0] - pad_x <= p[0]
+                && p[0] <= u[2] + pad_x
+                && u[1] - pad_y <= p[1]
+                && p[1] <= u[3] + pad_y;
+            let near = droplet_grab_from(&stored.lines, page_rect, p).is_some();
+            if !inside && !near {
+                continue;
+            }
+            let grab =
+                droplet_grab_from(&stored.lines, page_rect, p).map(|front| {
+                    (Grab::Note { id: ann.id.clone(), orig: stored.clone() }, front)
+                });
+            return Some(Reveal {
+                display: stored.clone(),
+                grab,
+                dragging: None,
+                note_mark: !matches!(ann.anchor, Anchor::TextMargin { .. }),
+            });
+        }
+        None
+    }
+
+    /// The span a stored text note shows right now: its mid-drag preview
+    /// while an end is being pulled — the derived pin, the snapped dot and
+    /// the desk mark all ride along — else the stored words.
+    fn note_span_preview(&self, id: &str) -> Option<crate::model::TextSpan> {
+        match &self.span_drag {
+            Some(SpanDrag::Note { id: did, preview, .. }) if did == id => Some(preview.clone()),
+            _ => None,
+        }
+    }
+
+    /// A droplet has seized the pointer: the drag begins. Creation pulls
+    /// the standing selection's ends; a stored note opens a preview of
+    /// its stored span — the store is touched only when the handle drops.
+    fn begin_span_drag(
+        &mut self,
+        page_no: u32,
+        grab: Grab,
+        front: bool,
+        p: Option<Pos2>,
+        page_rect: Rect,
+    ) {
+        let pos = p.map(|p| norm_page_pt(p, page_rect)).unwrap_or([0.5, 0.5]);
+        self.span_drag = Some(match grab {
+            Grab::Create => SpanDrag::Create {
+                page: page_no,
+                front,
+                pointer: pos,
+                sent: [f32::MIN_POSITIVE, f32::MIN_POSITIVE],
+            },
+            Grab::Note { id, orig } => SpanDrag::Note {
+                page: page_no,
+                id,
+                orig: orig.clone(),
+                preview: orig,
+                front,
+                pointer: pos,
+                sent: [f32::MIN_POSITIVE, f32::MIN_POSITIVE],
+            },
+        });
+    }
+
+    /// Dispatch a handle-drag refinement: the dragged handle's pointer
+    /// position asks for the nearest character boundary against the
+    /// standing range. Only real travel goes out — a droplet riding
+    /// still pixels is no question worth asking — and answers refuse any
+    /// but the newest request number.
+    fn request_span(&mut self, page: u32, pos: [f32; 2], front: bool, first: u32, last: u32) {
+        if let Some(d) = self.span_drag.as_mut() {
+            d.set_pointer(pos);
+        }
+        let moved = match self.span_drag.as_ref() {
+            Some(d) => {
+                let s = d.sent();
+                (s[0] - pos[0]).abs() + (s[1] - pos[1]).abs() > 0.0015
+            }
+            None => return,
+        };
+        if !moved {
+            return;
+        }
+        self.span_req += 1;
+        if let Some(tx) = &self.render_tx {
+            let _ = tx.send(RenderJob::Span {
+                page,
+                req: self.span_req,
+                pos,
+                front,
+                first,
+                last,
+            });
+        }
+        if let Some(d) = self.span_drag.as_mut() {
+            d.set_sent(pos);
+        }
+    }
+
+    /// A handle-drag answer lands: only the newest request counts, the
+    /// drag must still live, and a creation drag needs its selection
+    /// standing (an arm may have snatched the words mid-flight).
+    fn apply_span_answer(&mut self, page: u32, req: u64, span: Option<MappedSpan>) {
+        if self.span_req != req || self.span_drag.is_none() {
+            return; // a lagging pointer frame; the drag may have ended
+        }
+        let Some(sp) = span else { return };
+        match self.span_drag.as_mut() {
+            Some(SpanDrag::Create { .. }) => {
+                if self.selection.as_ref().map(|(p, _)| *p) == Some(page) {
+                    // the standing selection keeps its raw box; only the
+                    // words underneath are re-chosen
+                    self.mapped = Some((page, sp));
+                }
+            }
+            Some(SpanDrag::Note { preview, .. }) => {
+                // the preview evolves while the store sleeps
+                *preview = crate::model::TextSpan {
+                    start: sp.start,
+                    end: sp.end,
+                    lines: sp.lines,
+                    quote: sp.quote,
+                };
+            }
+            None => {}
+        }
+    }
+
+    /// A stored note's pulled ends, committed on release: the span's
+    /// words, line rects and quote are rewritten, and everything
+    /// downstream — the desk mark, the strip's typewriter slip, a
+    /// marginalia dot re-snapped to the passage's last line — derives
+    /// from the stored span by itself.
+    fn commit_note_span(
+        &mut self,
+        id: &str,
+        orig: &crate::model::TextSpan,
+        preview: &crate::model::TextSpan,
+    ) {
+        if preview == orig {
+            return; // the nudge returned home: nothing to write
+        }
+        let Some(mut ann) = self.fetch_annotation(id) else { return };
+        ann.updated_at = now_secs();
+        match &mut ann.anchor {
+            Anchor::TextPin { span, .. }
+            | Anchor::TextMargin { span, .. }
+            | Anchor::ExtTextPin { span, .. } => *span = preview.clone(),
+            _ => return,
+        }
+        self.save_annotation(ann);
+    }
+
     /// A note born from words. The selection's page wins — in book view
     /// a passage on the left sheet must stick to that sheet even when
     /// the spread anchor sits elsewhere.
@@ -2409,6 +2759,12 @@ impl Reader {
         };
         crate::store::with_store(&self.store, |s| s.insert_annotation(self.book.id, &ann)).ok();
         self.annotations.push(ann.clone());
+        // strictly on birth: if the strip is open it asks to center on the
+        // newcomer (a note, a marginalium or a link note alike)
+        if self.show_notes_panel {
+            self.strip_focus = Some(ann.id.clone());
+            self.scroll_trace(format!("birth: wish set id={} page={}", ann.id, page));
+        }
         self.armed = None;
         self.editing = Some(EditingNote::fresh(ann.id, String::new()));
     }
@@ -2569,6 +2925,7 @@ impl Reader {
         // note born from words derives it from the middle of the passage
         // — and that pin is semantic, so it cannot be dragged. Link notes
         // follow their cousins exactly, words or point.
+        let preview = self.note_span_preview(&ann.id);
         let (pin_xy, card, card_s, size_stored, pin_movable) = match ann.anchor {
             Anchor::PostIt {
                 x,
@@ -2582,7 +2939,11 @@ impl Reader {
                 card,
                 card_s,
                 size,
-            } => (span.pin(), card, card_s, size, false),
+            } => {
+                // a mid-drag span moves the derived pin ahead of the store
+                let sp = preview.as_ref().unwrap_or(span);
+                (sp.pin(), card, card_s, size, false)
+            }
             Anchor::ExtPostIt {
                 x,
                 y,
@@ -2597,7 +2958,10 @@ impl Reader {
                 card_s,
                 size,
                 ..
-            } => (span.pin(), card, card_s, size, false),
+            } => {
+                let sp = preview.as_ref().unwrap_or(span);
+                (sp.pin(), card, card_s, size, false)
+            }
             _ => return,
         };
         // a link note's card is furniture for its destination: thumbnail
@@ -3004,7 +3368,10 @@ impl Reader {
         };
         let (pin_xy, pin_movable) = match &ann.anchor {
             Anchor::ExtPostIt { x, y, .. } => ([*x, *y], true),
-            Anchor::ExtTextPin { span, .. } => (span.pin(), false),
+            Anchor::ExtTextPin { span, .. } => {
+                let preview = self.note_span_preview(&ann.id);
+                (preview.as_ref().unwrap_or(span).pin(), false)
+            }
             _ => return,
         };
         let (card_m, card_s_m, size) = match &ann.anchor {
@@ -3296,9 +3663,14 @@ impl Reader {
         // a geometric note's dot keeps its stored height; a note born from
         // words derives its dot from the line holding the passage's last
         // word — and is snapped: that dot is not draggable
+        let preview = self.note_span_preview(&ann.id);
         let (y_frac, snapped, span) = match ann.anchor {
             Anchor::Margin { y } => (y, false, None),
-            Anchor::TextMargin { ref span } => (span.margin_y(), true, Some(span)),
+            Anchor::TextMargin { ref span } => {
+                // a mid-drag span moves the dot and its mark ahead of the store
+                let sp = preview.as_ref().unwrap_or(span);
+                (sp.margin_y(), true, Some(sp))
+            }
             _ => return,
         };
 
@@ -3576,6 +3948,42 @@ impl Reader {
         });
     }
 
+    /// Right-click on held words: quick-create from the selection — the
+    /// same three births the bar buttons offer, taken by the very same
+    /// methods (a mapping still in flight is claimed and fulfilled on
+    /// arrival, exactly as the bar buttons do it).
+    fn passage_context_menu(&mut self, resp: &egui::Response) {
+        resp.context_menu(|ui| {
+            if ui
+                .button("📌 Create Post-it")
+                .on_hover_text("the words become a pinned note")
+                .clicked()
+            {
+                self.arm_or_text_note(ArmMode::PostIt);
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            if ui
+                .button("🗒 Create Marginalia")
+                .on_hover_text("the words become marginal text")
+                .clicked()
+            {
+                self.arm_or_text_note(ArmMode::Margin);
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            if ui
+                .button("🔗 Link external page")
+                .on_hover_text("pin another book's page, anchored to these words")
+                .clicked()
+            {
+                self.arm_or_link();
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+
     fn note_hover_bar(&mut self, ui: &mut Ui, ann: &Annotation, rect: Rect) {
         let bar_y = (rect.min.y - BAR_H - 4.0).max(4.0);
         let bar = Rect::from_min_size(pos2(rect.min.x, bar_y), vec2(rect.width(), BAR_H));
@@ -3842,7 +4250,7 @@ impl Reader {
         // the strip scrolls on the wheel while the pointer rides it
         // (hovering the strip is the strip's business, not the desk's);
         // content drags stay dead — only the scrollbar and the wheel move it
-        ScrollArea::vertical()
+        let strip = ScrollArea::vertical()
             .scroll_source(egui::containers::scroll_area::ScrollSource {
                 scroll_bar: true,
                 drag: egui::containers::scroll_area::DragScroll::Never,
@@ -3920,6 +4328,17 @@ impl Reader {
             // at this book, each clickable back to its source
             self.notes_pointed_here(ui);
         });
+
+        self.scroll_trace(format!(
+            "pass done: wish_left={:?} offset={:?} unclamped={:?}",
+            self.strip_focus.clone(),
+            strip.state.clamped_offset(),
+            strip.state.unclamped_offset()
+        ));
+
+        // one strip pass, one chance: a wish not granted by a tile this
+        // pass dies here — it can never linger into some later frame
+        self.strip_focus = None;
 
         // footer: sidecar buttons (moved over from the links panel)
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -4086,6 +4505,33 @@ impl Reader {
         }
     }
 
+    /// Temporary scroll diagnosis, on with MARGINAL_SCROLL_TRACE=1;
+    /// prints to stderr, to be removed once the glide is proven.
+    fn scroll_trace(&self, msg: String) {
+        #[cfg(debug_assertions)]
+        if std::env::var("MARGINAL_SCROLL_TRACE").as_deref() == Ok("1") {
+            eprintln!("[scroll-trace] {msg}");
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = msg;
+    }
+
+    /// A newborn's one wish: the strip glides so the tile rides as close to
+    /// the middle of the film as the list allows — at its edges (a fresh
+    /// page-1 note, the book's end) the scroll simply clamps. Consumed at
+    /// first sight; a closed strip means the wish is never made.
+    fn wish_centered(&mut self, ui: &mut Ui, id: &str, tile: Rect) {
+        if self.strip_focus.as_deref() == Some(id) {
+            self.scroll_trace(format!(
+                "wish matched: tile={:?} clip={:?}",
+                tile,
+                ui.clip_rect()
+            ));
+            ui.scroll_to_rect(tile, Some(egui::Align::Center));
+            self.strip_focus = None;
+        }
+    }
+
     /// One sidebar post-it: the same paper tile code path as the desk,
     /// width pinned to the strip (height flows from the ink).
     fn sidebar_postit(&mut self, ui: &mut Ui, ann: &Annotation, tile_w: f32) {
@@ -4127,6 +4573,7 @@ impl Reader {
         let h = (ink_h + excerpt_h).max(46.0);
 
         let (rect, _resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+        self.wish_centered(ui, &ann.id, rect);
         let card = rect.intersect(rect.expand(0.0)); // full row = card
 
         paint_paper(&painter, card, egui::util::hash(ann.id.clone()), card_fill, &grain, &shadow, false);
@@ -4258,6 +4705,7 @@ impl Reader {
         let h = excerpt_h + photo_h + strip_h + cap_h + 12.0;
 
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+        self.wish_centered(ui, &ann.id, rect);
         paint_paper(&painter, rect, egui::util::hash(ann.id.clone()), mat, &grain, &shadow, false);
 
         // the words' slip, typewriter ink on the mat
@@ -4444,6 +4892,7 @@ impl Reader {
         };
         let h = (ink_h + excerpt_h).max(42.0);
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+        self.wish_centered(ui, &ann.id, rect);
 
         // the excerpt slip and its hairline, then the handwriting beneath.
         // No hover widget: the whole passage is right there on the tile.
@@ -5058,6 +5507,199 @@ fn paint_text_mark(painter: &egui::Painter, page_rect: Rect, lines: &[[f32; 4]],
             Stroke::new(1.6, chalk),
         );
     }
+}
+
+// ==================================================================
+// Selection handles: two droplets at a mapped passage's ends, gripped
+// the way phones grip words — the front pulls the first character, the
+// back pulls the last, and neither may pass its twin.
+// ==================================================================
+
+/// Handle geometry, screen pixels.
+mod handles {
+    /// tip to bulb center — the droplet floats above the words it points at
+    pub const DROP: f32 = 16.0;
+    /// bulb radius at rest
+    pub const RADIUS: f32 = 5.5;
+    /// bulb radius hovered or mid-drag
+    pub const RADIUS_UP: f32 = 7.0;
+    /// generous grab distance around tip or bulb
+    pub const GRAB: f32 = 18.0;
+}
+
+/// Which drag a grabbed droplet begins: the standing selection's ends, or
+/// a stored text note's stored span (adjusted in place on commit).
+#[derive(Clone)]
+enum Grab {
+    Create,
+    Note { id: String, orig: crate::model::TextSpan },
+}
+
+/// One selection-handle drag. Creation pulls the fresh selection before
+/// its note is born; a note pull keeps a preview — the store is touched
+/// only when the handle drops, and Esc reverts by dropping the preview.
+enum SpanDrag {
+    Create {
+        page: u32,
+        front: bool,
+        pointer: [f32; 2],
+        sent: [f32; 2],
+    },
+    Note {
+        id: String,
+        page: u32,
+        orig: crate::model::TextSpan,
+        preview: crate::model::TextSpan,
+        front: bool,
+        pointer: [f32; 2],
+        sent: [f32; 2],
+    },
+}
+
+impl SpanDrag {
+    fn page(&self) -> u32 {
+        match self {
+            SpanDrag::Create { page, .. } | SpanDrag::Note { page, .. } => *page,
+        }
+    }
+    fn sent(&self) -> [f32; 2] {
+        match self {
+            SpanDrag::Create { sent, .. } | SpanDrag::Note { sent, .. } => *sent,
+        }
+    }
+    fn set_sent(&mut self, p: [f32; 2]) {
+        match self {
+            SpanDrag::Create { sent, .. } | SpanDrag::Note { sent, .. } => *sent = p,
+        }
+    }
+    fn set_pointer(&mut self, p: [f32; 2]) {
+        match self {
+            SpanDrag::Create { pointer, .. } | SpanDrag::Note { pointer, .. } => *pointer = p,
+        }
+    }
+}
+
+/// What the desk shows for the handles, on one page, this frame.
+struct Reveal {
+    /// the span whose line rects the stationary droplets ride: the mapped
+    /// selection while it waits for its note; a stored note's span (or
+    /// its mid-drag preview) while the pointer visits it
+    display: crate::model::TextSpan,
+    /// the grab a droplet under the pointer would begin, and which end
+    grab: Option<(Grab, bool)>, // bool: true = the front (first character)
+    /// the drag in progress on this page: (the pulled end, pointer pos)
+    dragging: Option<(bool, [f32; 2])>,
+    /// a stored note's words painting their mark while visited — post-its
+    /// born from words and link notes keep their passage quiet until
+    /// then; marginalia's chalk is always up and paints itself
+    note_mark: bool,
+}
+
+/// Screen-space tip of each droplet: the passage's first line's left end
+/// and last line's right end (the bottom corners of the line quads, in
+/// reading order).
+fn droplet_tips(lines: &[[f32; 4]], page_rect: Rect) -> Option<(Pos2, Pos2)> {
+    let first = lines.first()?;
+    let last = lines.last()?;
+    let sx = |v: f32| page_rect.min.x + v * page_rect.width();
+    let sy = |v: f32| page_rect.min.y + v * page_rect.height();
+    Some((pos2(sx(first[0]), sy(first[3])), pos2(sx(last[2]), sy(last[3]))))
+}
+
+/// A droplet's bulb center: it floats above the tip it points at.
+fn droplet_body(tip: Pos2) -> Pos2 {
+    tip - vec2(0.0, handles::DROP)
+}
+
+/// Does the pointer ride one of the droplets over `lines`? true = front.
+fn droplet_grab_from(lines: &[[f32; 4]], page_rect: Rect, p: [f32; 2]) -> Option<bool> {
+    let pointer = pos2(
+        page_rect.min.x + p[0] * page_rect.width(),
+        page_rect.min.y + p[1] * page_rect.height(),
+    );
+    let (ft, bt) = droplet_tips(lines, page_rect)?;
+    let rides = |tip: Pos2| pointer.distance(tip) < handles::GRAB || pointer.distance(droplet_body(tip)) < handles::GRAB;
+    if rides(ft) {
+        Some(true)
+    } else if rides(bt) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The droplet's outline in screen space: tip first and last, the two
+/// tangent touch points, then the sampled far-side arc between them.
+fn droplet_outline(tip: Pos2, r: f32) -> Vec<Pos2> {
+    let c = droplet_body(tip);
+    let d = (tip.y - c.y).max(r);
+    // where the tangent lines from the tip graze the bulb: the touch point
+    // sits where tip→touch ⊥ touch→center
+    let k = (r / d).clamp(0.0, 1.0);
+    let spread = (1.0 - k * k).sqrt();
+    let drop = r * k;
+    let lt = pos2(c.x - r * spread, c.y + drop);
+    let rt = pos2(c.x + r * spread, c.y + drop);
+    // the far-side arc between the two touches, through the bulb's top
+    let a0 = (lt.y - c.y).atan2(lt.x - c.x);
+    let a1 = (rt.y - c.y).atan2(rt.x - c.x);
+    let sweep = (a1 - a0).rem_euclid(std::f32::consts::TAU);
+    let mut pts: Vec<Pos2> = vec![tip];
+    for i in 0..=24 {
+        let ang = a0 + sweep * (i as f32 / 24.0);
+        pts.push(pos2(c.x + r * ang.cos(), c.y + r * ang.sin()));
+    }
+    pts.push(tip);
+    pts
+}
+/// One droplet: a red pin pointing down at an end of the passage, round bulb
+/// floating above. The sides are the two true tangent lines from the tip to
+/// the bulb — touch, not overshoot — and the outline closes around the
+/// bulb's far side: the classic map pin.
+fn paint_droplet(painter: &egui::Painter, tip: Pos2, r: f32) {
+    painter.add(egui::Shape::Path(egui::epaint::PathShape {
+        points: droplet_outline(tip, r),
+        closed: true,
+        fill: crate::theme::PIN_RED.into(),
+        stroke: egui::Stroke::new(1.0, Color32::from_rgb(140, 40, 40)).into(),
+    }));
+}
+
+/// The handles over a page: a visited note's words under their wash, two
+/// droplets on the passage's ends — the dragged one riding the pointer,
+/// both a touch larger while gripped.
+fn paint_reveal(ui: &Ui, page_rect: Rect, rv: &Reveal) {
+    if rv.note_mark {
+        paint_text_mark(ui.painter(), page_rect, &rv.display.lines, true);
+    }
+    let Some((mut ft, mut bt)) = droplet_tips(&rv.display.lines, page_rect) else { return };
+    let to_screen = |p: [f32; 2]| {
+        pos2(
+            page_rect.min.x + p[0] * page_rect.width(),
+            page_rect.min.y + p[1] * page_rect.height(),
+        )
+    };
+    match rv.dragging {
+        Some((true, p)) => ft = to_screen(p),
+        Some((false, p)) => bt = to_screen(p),
+        None => {}
+    }
+    let rf = if rv.dragging.map(|(f, _)| f).unwrap_or(false)
+        || rv.grab.as_ref().map(|(_, f)| *f).unwrap_or(false)
+    {
+        handles::RADIUS_UP
+    } else {
+        handles::RADIUS
+    };
+    let rb = if rv.dragging.map(|(f, _)| !f).unwrap_or(false)
+        || rv.grab.as_ref().map(|(_, f)| !*f).unwrap_or(false)
+    {
+        handles::RADIUS_UP
+    } else {
+        handles::RADIUS
+    };
+    paint_droplet(ui.painter(), ft, rf);
+    paint_droplet(ui.painter(), bt, rb);
 }
 
 /// A ring that fills clockwise from 12 o'clock up to `frac` — the loading
@@ -5781,6 +6423,404 @@ mod text_selection_tests {
         assert_eq!(got, vec![[0.10, 0.10, 0.90, 0.14]]);
         // empty paper picks nothing
         assert!(drag_lines(&lines, [0.0, 0.95, 1.0, 0.99]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod selection_handle_tests {
+    use super::*;
+
+    const PR: Rect = Rect::from_min_max(pos2(50.0, 50.0), pos2(650.0, 850.0));
+    use crate::store::with_store;
+
+    fn span(lines: Vec<[f32; 4]>) -> crate::model::TextSpan {
+        crate::model::TextSpan {
+            start: 10,
+            end: 40,
+            lines,
+            quote: "some words".into(),
+        }
+    }
+
+    fn two_lines() -> Vec<[f32; 4]> {
+        vec![[0.20, 0.10, 0.80, 0.20], [0.15, 0.30, 0.85, 0.40]]
+    }
+
+    fn page_pt(p: [f32; 2]) -> Pos2 {
+        pos2(
+            PR.min.x + p[0] * PR.width(),
+            PR.min.y + p[1] * PR.height(),
+        )
+    }
+
+    #[test]
+    fn droplets_park_at_the_passage_ends() {
+        let (ft, bt) = droplet_tips(&two_lines(), PR).unwrap();
+        // the front droplet hugs the FIRST line's bottom-left, the back
+        // droplet the LAST line's bottom-right
+        assert!((ft.x - page_pt([0.20, 0.20]).x).abs() < 1e-4);
+        assert!((ft.y - page_pt([0.0, 0.20]).y).abs() < 1e-4);
+        assert!((bt.x - page_pt([0.85, 0.0]).x).abs() < 1e-4);
+        assert!((bt.y - page_pt([0.0, 0.40]).y).abs() < 1e-4);
+        assert!(droplet_tips(&[], PR).is_none(), "an empty span shows nothing");
+    }
+
+    #[test]
+    fn the_pointer_grabs_the_droplet_it_rides() {
+        let lines = two_lines();
+        // front tip: bottom-left of line one
+        let ft = [0.20, 0.20];
+        // back body: floating above the LAST line's bottom-right
+        let bt_body = [0.85, 0.40 - handles::DROP / PR.height()];
+        // near the front droplet (tip and bulb both grab)
+        assert_eq!(droplet_grab_from(&lines, PR, [ft[0] + 0.008, ft[1] + 0.004]), Some(true));
+        assert_eq!(droplet_grab_from(&lines, PR, bt_body), Some(false));
+        // plain words in between are paper, not handles
+        assert_eq!(droplet_grab_from(&lines, PR, [0.5, 0.35]), None);
+        // and none for a span without lines
+        assert_eq!(droplet_grab_from(&[], PR, [0.5, 0.35]), None);
+    }
+
+    #[test]
+    fn the_droplet_silhouette_is_a_map_pin() {
+        // at rest size: tip below, bulb above, sides tangent
+        let tip = pos2(300.0, 200.0);
+        let pts = droplet_outline(tip, handles::RADIUS);
+        // the two side touches graze the bulb: tip→touch ⊥ touch→center
+        let c = droplet_body(tip);
+        for p in [pts[1], pts[pts.len() - 2]] {
+            let dx = (p.x - tip.x) * (p.x - c.x);
+            let dy = (p.y - tip.y) * (p.y - c.y);
+            assert!(
+                (dx + dy).abs() < 1e-3,
+                "the side must be tangent at ({}, {}): dot = {}",
+                p.x, p.y, dx + dy
+            );
+        }
+        // the arc passes through the bulb's far side: the highest outline
+        // point touches the top of the circle, never overshoots it
+        let top = pts
+            .iter()
+            .copied()
+            .min_by(|a, b| a.y.partial_cmp(&b.y).unwrap())
+            .unwrap();
+        assert!((top.y - (c.y - handles::RADIUS)).abs() < 1e-2);
+        // and the outline starts and ends at the tip — no stray spikes
+        assert_eq!(*pts.first().unwrap(), tip);
+        assert_eq!(*pts.last().unwrap(), tip);
+        // bigger grabbed bulb: the tangency survives the radius change
+        let pts = droplet_outline(tip, handles::RADIUS_UP);
+        let c = droplet_body(tip);
+        for p in [pts[1], pts[pts.len() - 2]] {
+            let dot = (p.x - tip.x) * (p.x - c.x) + (p.y - tip.y) * (p.y - c.y);
+            assert!(dot.abs() < 1e-3);
+        }
+    }
+
+    /// A reader over a real temp-store book, with one text note on page 1.
+    fn note_reader() -> (Reader, Annotation) {
+        let dir = std::env::temp_dir().join(format!(
+            "marg-handles-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::store::Store::open(&dir.join("test.db")).unwrap(),
+        ));
+        let id = store
+            .lock()
+            .unwrap()
+            .upsert_book("fp-handles", "/tmp/x.pdf", "T", crate::model::BookFormat::Pdf, 1, 1)
+            .unwrap();
+        store.lock().unwrap().set_meta("last_folder", "/tmp").unwrap();
+        let meta = crate::model::BookMeta {
+            id,
+            fingerprint: "fp-handles".into(),
+            path: "/tmp/x.pdf".into(),
+            title: "Handle Book".into(),
+            author: None,
+            format: crate::model::BookFormat::Pdf,
+            page_count: Some(6),
+            size_bytes: 0,
+            mtime: 0,
+            has_thumb: false,
+        };
+        let ann = Annotation {
+            id: uuid::Uuid::new_v4().to_string(),
+            page: 2,
+            anchor: Anchor::TextPin {
+                span: span(two_lines()),
+                card: None,
+                card_s: None,
+                size: None,
+            },
+            body: String::new(),
+            color: "yellow".into(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        with_store(&store, |s| s.insert_annotation(id, &ann)).unwrap();
+        let reader = Reader::open(store, meta);
+        (reader, ann)
+    }
+
+    fn mapped(lines: Vec<[f32; 4]>, start: u32, end: u32, quote: &str) -> MappedSpan {
+        MappedSpan {
+            start,
+            end,
+            lines,
+            quote: quote.into(),
+        }
+    }
+
+    #[test]
+    fn creation_offer_prefers_the_standing_selection() {
+        let (mut r, _ann) = note_reader();
+        assert!(r.handle_reveal(1, &[], PR, Some(pos2(300.0, 400.0)), true).is_none());
+        // standing selection on page 1: its ends are always offered, even
+        // with the pointer parked nowhere near them
+        r.selection = Some((1, [0.1, 0.1, 0.6, 0.13]));
+        r.mapped = Some((1, mapped(two_lines(), 10, 40, "some words")));
+        let rv = r
+            .handle_reveal(1, &[], PR, Some(pos2(300.0, 400.0)), true)
+            .expect("a standing selection always offers its ends");
+        assert!(rv.grab.is_none() && rv.dragging.is_none() && !rv.note_mark);
+        // hovering the front droplet offers the creation grab
+        let rv = r
+            .handle_reveal(1, &[], PR, Some(page_pt([0.21, 0.21])), true)
+            .unwrap();
+        let (grab, front) = rv.grab.expect("the pointer rides the front droplet");
+        assert!(matches!(grab, Grab::Create) && front);
+        // another visit mode (panning) shows nothing
+        assert!(r.handle_reveal(1, &[], PR, Some(page_pt([0.21, 0.21])), false).is_none());
+    }
+
+    #[test]
+    fn a_stored_note_reveals_its_words_under_the_pointer() {
+        let (r, ann) = note_reader();
+        let anns = vec![ann.clone()];
+        // the pointer on the note's passage (ann lives on page 2)
+        let rv = r
+            .handle_reveal(2, &anns, PR, Some(page_pt([0.5, 0.25])), true)
+            .expect("the pointer rides the note's words");
+        assert!(rv.note_mark, "a post-it's stored words show their mark");
+        let _ = rv.grab; // parked between the handles: no grab necessarily
+        // and its droplets grab: parked on the floating back bulb
+        let bt_body = [0.85, 0.40 - handles::DROP / PR.height()];
+        let rv = r
+            .handle_reveal(2, &anns, PR, Some(page_pt(bt_body)), true)
+            .unwrap();
+        let (grab, front) = rv.grab.expect("the hanging back bulb of the stored note");
+        match grab {
+            Grab::Note { id, orig } => {
+                assert_eq!(id, ann.id);
+                assert_eq!(orig, span(two_lines()));
+            }
+            _ => panic!("a stored note grab, not a creation grab"),
+        }
+        assert!(!front);
+    }
+
+    #[test]
+    fn a_note_drag_previews_then_commits_in_the_store() {
+        let (mut r, ann) = note_reader();
+        // grab the note's back end
+        r.begin_span_drag(
+            2,
+            Grab::Note { id: ann.id.clone(), orig: span(two_lines()) },
+            false,
+            Some(pos2(500.0, 655.0)),
+            PR,
+        );
+        let r0 = r.span_req;
+        // the answer lands (newest request, drag live): a shorter span
+        let answer = mapped(vec![two_lines()[0]], 10, 20, "some");
+        r.span_req += 1;
+        r.apply_span_answer(2, r.span_req, Some(answer));
+        // the preview rides, the store sleeps
+        let stored_ann = r.fetch_annotation(&ann.id).unwrap();
+        match &stored_ann.anchor {
+            Anchor::TextPin { span, .. } => assert_eq!(span.end, 40, "the store still holds the old span"),
+            _ => panic!("fixture was a text note"),
+        }
+        // release commits: the span (and its words) land in SQLite
+        let preview = match self_span(&r) {
+            Some(s) => s,
+            None => panic!("the mid-drag preview vanished"),
+        };
+        r.commit_note_span(&ann.id, &span(two_lines()), &preview);
+        let committed = r.fetch_annotation(&ann.id).unwrap();
+        match &committed.anchor {
+            Anchor::TextPin { span, .. } => {
+                assert_eq!(span.end, 20);
+                assert_eq!(span.quote, "some");
+                assert_eq!(span.lines.len(), 1);
+            }
+            _ => panic!("fixture was a text note"),
+        }
+        assert!(committed.updated_at > 0, "the adjustment bumps the timestamp");
+        // and the page of record: re-read from SQLite
+        let all = with_store(&r.store, |s| s.annotations_for_book(r.book.id)).unwrap();
+        let from_db = all.iter().find(|a| a.id == ann.id).unwrap();
+        match &from_db.anchor {
+            Anchor::TextPin { span, .. } => assert_eq!(span.end, 20, "the store row moved"),
+            _ => panic!("fixture was a text note"),
+        }
+        // a commit that returns home writes nothing
+        let before = r.fetch_annotation(&ann.id).unwrap();
+        r.commit_note_span(&ann.id, &span(two_lines()), &span(two_lines()));
+        let after = r.fetch_annotation(&ann.id).unwrap();
+        assert_eq!(before.updated_at, after.updated_at);
+        assert_eq!(r.span_req, r0 + 1, "only one refinement flew in this test");
+    }
+
+    fn self_span(r: &Reader) -> Option<crate::model::TextSpan> {
+        match &r.span_drag {
+            Some(SpanDrag::Note { preview, .. }) => Some(preview.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn lagging_answers_and_dead_drags_are_refused() {
+        let (mut r, _ann) = note_reader();
+        r.begin_span_drag(
+            1,
+            Grab::Create,
+            true,
+            Some(pos2(120.0, 80.0)),
+            PR,
+        );
+        r.span_req += 1;
+        let stale_req = r.span_req - 1;
+        // an older request number never re-appears
+        r.apply_span_answer(1, stale_req, Some(mapped(two_lines(), 0, 5, "old")));
+        assert!(r.mapped.is_none(), "a lagging answer is refused");
+        // the newest answer may land: creation needs the selection standing
+        r.span_req += 1;
+        r.apply_span_answer(1, r.span_req, Some(mapped(two_lines(), 0, 5, "new")));
+        assert!(r.mapped.is_none(), "no standing selection: the words have nowhere to go");
+        r.selection = Some((1, [0.1, 0.1, 0.6, 0.13]));
+        r.apply_span_answer(1, r.span_req, Some(mapped(two_lines(), 0, 5, "landed")));
+        let landed = r.mapped.as_ref().map(|(_, s)| s.quote.clone()).unwrap_or_default();
+        assert_eq!(landed, "landed");
+        // a drag that ended while the answer flew is refused too
+        r.span_drag = None;
+        r.span_req += 1;
+        r.apply_span_answer(1, r.span_req, Some(mapped(two_lines(), 0, 9, "late")));
+        let last_quote = r.mapped.as_ref().map(|(_, s)| s.quote.clone());
+        assert_eq!(last_quote, Some("landed".into()));
+    }
+}
+
+/// The glide, reproduced headless: a scroll request made mid-pass must
+/// move the strip — the library contract the newborn-centering stands on.
+#[cfg(test)]
+mod strip_glide_probe {
+    use egui::style::ScrollAnimation;
+
+    #[test]
+    fn a_midpass_scroll_request_centers_the_tile() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let mut offsets_y = Vec::new();
+        for _ in 0..4 {
+            let output = ctx.run_ui(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let strip = egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(2000.0);
+                        let (tile, _) =
+                            ui.allocate_exact_size(egui::vec2(100.0, 46.0), egui::Sense::click());
+                        ui.scroll_to_rect_animation(
+                            tile,
+                            Some(egui::Align::Center),
+                            ScrollAnimation::none(),
+                        );
+                        ui.add_space(2000.0);
+                    });
+                    offsets_y.push(strip.state.clamped_offset().y);
+                });
+            });
+            output.drop_without_applying_deltas();
+        }
+        println!("strip offset per frame: {offsets_y:?}");
+        let moved = offsets_y.iter().any(|y| *y > 500.0);
+        assert!(moved, "the strip must move when the wish is made: {offsets_y:?}");
+        let settled = offsets_y.last().copied().unwrap_or(0.0);
+        assert!(settled > 500.0, "the strip must stay scrolled: {offsets_y:?}");
+    }
+
+    #[test]
+    fn the_film_structure_midpass_request_still_centers() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut offsets_y = Vec::new();
+        for _ in 0..4 {
+            let output = ctx.run_ui(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // the film's nesting, exactly: panel inside panel —
+                    // inside it the Area, the body scope, the strip
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let film = egui::Rect::from_min_size(
+                            egui::pos2(980.0, 40.0),
+                            egui::vec2(286.0, 740.0),
+                        );
+                        egui::Area::new(egui::Id::unique("notes-film-layer"))
+                            .order(egui::Order::Middle)
+                            .fixed_pos(film.min)
+                            .show(ui.ctx(), |ui| {
+                                ui.scope_builder(
+                                    egui::UiBuilder::new()
+                                        .id_salt("notes-film-body")
+                                        .max_rect(film.shrink2(egui::vec2(6.0, 6.0))),
+                                    |ui| {
+                                        let strip =
+                                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                                ui.add_space(2000.0);
+                                                let (tile, _) = ui.allocate_exact_size(
+                                                    egui::vec2(100.0, 46.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                ui.scroll_to_rect_animation(
+                                                    tile,
+                                                    Some(egui::Align::Center),
+                                                    ScrollAnimation::none(),
+                                                );
+                                                ui.add_space(2000.0);
+                                            });
+                                        offsets_y.push(strip.state.clamped_offset().y);
+                                    },
+                                );
+                            });
+                    });
+                });
+            });
+            output.drop_without_applying_deltas();
+        }
+        println!("film structure offsets per frame: {offsets_y:?}");
+        let moved = offsets_y.iter().any(|y| *y > 500.0);
+        assert!(
+            moved,
+            "the film-structured strip must move when the wish is made: {offsets_y:?}"
+        );
+        let settled = offsets_y.last().copied().unwrap_or(0.0);
+        assert!(
+            settled > 500.0,
+            "the film-structured strip must stay scrolled: {offsets_y:?}"
+        );
     }
 }
 

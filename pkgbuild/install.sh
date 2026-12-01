@@ -9,6 +9,7 @@ command -v cargo >/dev/null || { echo "cargo not found — install the rust tool
 cargo build --release
 
 install -Dm755 target/release/marginal "$HOME/.local/bin/marginal"
+install -Dm755 target/release/marginal-mcp "$HOME/.local/bin/marginal-mcp"
 install -Dm644 pkgbuild/marginal.desktop "$HOME/.local/share/applications/marginal.desktop"
 install -Dm644 pkgbuild/marginal.svg "$HOME/.local/share/icons/hicolor/scalable/apps/marginal.svg"
 
