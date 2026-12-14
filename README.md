@@ -48,6 +48,29 @@ that lives *around* the text:
   books too); dragging is remembered per destination book and page. Clones
   are derived, never stored twice — delete the source note and the clone
   (and its remembered spot) go with it, no ghosts.
+- **Web images** (since v0.7) — paste a picture's web address and the
+  picture itself lands on the desk like a page photo: steel clip, a strip
+  naming `→ 🌐 example.com`, caption chit beneath, pinnable at a spot or
+  born under a swept passage. Fetched off-thread and verified by its bytes
+  (magic signature, a full decode, size caps) — an HTML error page can
+  never pass for a picture. The bytes are remembered in the library
+  database, so dead links and offline reading change nothing; ↻ on the
+  note's menu refetches. Clicking the photo opens the origin in the
+  browser; the notes strip carries the tile with its caption.
+- **Web pages** (since v0.7) — paste a page's address and a small 16:9
+  photo of its front lands the same way: rendered indirectly, from the
+  card image (`og:image`) the site itself publishes — two plain downloads,
+  no browser engine anywhere. Pages that publish no card wear the generic
+  uniform (the desk's own charcoal, dot grid and an empty frame — painted,
+  never stored), and ↻ looks again; the picture, once fetched, is cached
+  by the page's address and immortal like everything else on the desk.
+- **Right-click, everywhere** (since v0.7) — bare paper offers the
+  create-here menu: a post-it or marginalia at the very pointer, a tab,
+  and the three link pickers with the pin where you clicked, so the
+  toolbar becomes optional even for placements. Held words add 🔖 Bookmark
+  this page and 📋 Copy the passage to the quick-create menu; every note's
+  menu gains a 🎨 five-color row (the one property nothing could change
+  before) and 📋 Copy note text.
 - **Hyperlinks** — connect any note to another note, any page of any book
   (by content fingerprint), or an external URL. Hand-drawn dashed threads,
   drawn across spreads when both notes are open. In the notes strip each
@@ -81,6 +104,14 @@ that lives *around* the text:
   notes strip the tabs lie flat, title upright, like the post-its they
   share a painter with; double-click retypes one in place. There is no
   drag: peel and re-stick.
+- **The bookmark shelf** (since v0.7) — the strip pins the bookmarks in a
+  fixed shelf above the scrolling film, so the wheel never takes them
+  away; a chevron folds the whole shelf down to one quiet header line
+  (`▾ 🔖 Bookmarks · N`) when the space is wanted. A tab's title there
+  keeps its full 14pt ink and wraps onto extra lines — the slip grows
+  taller, never smaller; if the tabs outnumber the room the shelf's own
+  inner wheel takes over, capped near half the strip so the notes below
+  never disappear.
 - **Marginalia** — white chalk handwriting (Rock Salt) floating beside the
   page, its dashed thread crossing the sheet to underline the exact passage.
   The anchor dot is draggable to re-target. The margin is a solved column:
@@ -159,10 +190,17 @@ a fallback.
 - `model.rs` — annotations: `PostIt`/`Margin` anchors (normalized 0..1 page
   coordinates, per-view-mode card positions), `TextPin`/`TextMargin` (born
   from words, on a `TextSpan`), `ExtPostIt`/`ExtTextPin` (external-page
-  links carrying a `LinkTarget`), link targets, book formats
+  links carrying a `LinkTarget`), link targets (a book page, a pasted web
+  image, a web page, an annotation, a URL), book formats
+- `webimage.rs` — fetching by address over ehttp off the UI thread:
+  pictures directly, pages via their published card (`og:image`), verified
+  by their bytes (magic signature, a full decode, byte and pixel caps);
+  the card image's bytes live in the store's cache, keyed by the address's
+  sha256
 - `store.rs` — SQLite schema: books keyed by sha256 fingerprint,
   annotations (with the `ext_slots` memory for clone positions), links,
-  per-book last-page memory, thumbnails, view preferences
+  per-book last-page memory, thumbnails, view preferences, the
+  `web_images` cache (picture bytes by URL hash)
 - `pdf.rs` — pdfium-render wrapper; a global pdfium engine, page rendering,
   text-line extraction and selection→span mapping, outline (chapter)
   extraction, one-shot thumbnail threads for other books' pages
@@ -188,7 +226,7 @@ opencode mcp add marginal --global -- marginal-mcp
 ```
 
 Six tools: `list_books`, `book_notes` (bookmarks + notes + connections +
-incoming pointers, in reading order), `search_notes` (bodies and quoted
+incoming pointers + their colors, in reading order), `search_notes` (bodies and quoted
 passages), `page_text`, `page_range` (≤100 pages, capped), and
 `search_text` (page + line + context per hit). The `book` argument takes
 a fingerprint, a title fragment, or the numeric id; ambiguous titles
@@ -211,6 +249,9 @@ headless egui interaction harness in `tests/postit_flow.rs`).
 - [x] M7 — notes born from the book's own words (v0.4)
 - [x] M8 — external pages: link notes, page photos, clones with memory, pointed-here (v0.5)
 - [x] M9 — selection handles: mobile-style droplet ends on fresh and stored spans (v0.6)
+- [x] M10 — web images: pasted picture links as page photos, cached in the library (v0.7)
+- [x] M11 — web pages: their published card (og:image) at 16:9, the generic uniform when none exists (v0.7)
+- [x] M12 — right-click everywhere + the pinned, chevron-foldable bookmark shelf with full-height wrapped titles (v0.7)
 - [ ] EPUB/MOBI renderers
 - [ ] cross-library graph view
 - [ ] exported "stamped" PDF copy

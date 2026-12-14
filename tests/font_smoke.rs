@@ -7,11 +7,14 @@ use egui::*;
 
 fn frame(ctx: &Context, input: RawInput, draw: impl FnOnce(&mut Ui)) {
     let mut draw = Some(draw);
-    ctx.run_ui(input, move |ui| {
+    let mut out = ctx.run_ui(input, move |ui| {
         if let Some(d) = draw.take() {
             d(ui);
         }
     });
+    // consume the frame's texture deltas (the embedded face's atlas lives
+    // there): dropping them unapplied panics the epaint texture pool
+    out.textures_delta.clear();
 }
 
 #[test]

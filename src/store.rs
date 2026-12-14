@@ -24,6 +24,17 @@ pub struct IncomingExt {
     pub quote: String,
 }
 
+/// The cached bytes of a web image (an `Image` note's picture): what one
+/// URL once fetched, with its format label (`png`/`jpeg`/…) and the time it
+/// was fetched. One row per URL — the URL is where it came from, the hash
+/// is how it is looked up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebImage {
+    pub bytes: Vec<u8>,
+    pub kind: String,
+    pub fetched_at: i64,
+}
+
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
@@ -119,6 +130,17 @@ impl Store {
                 x           REAL NOT NULL,
                 y           REAL NOT NULL,
                 PRIMARY KEY (src_note_id, book_fp, page)
+            );
+
+            -- the cached bytes of a web-image note's picture: what one URL
+            -- once fetched, keyed by its sha256, so the desk re-renders
+            -- offline and dead links stay immortal
+            CREATE TABLE IF NOT EXISTS web_images (
+                url_hash   TEXT PRIMARY KEY,
+                url        TEXT NOT NULL,
+                bytes      BLOB NOT NULL,
+                kind       TEXT NOT NULL DEFAULT '',
+                fetched_at INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS flags (
@@ -480,6 +502,43 @@ impl Store {
              ON CONFLICT (src_note_id, book_fp, page)
              DO UPDATE SET x=excluded.x, y=excluded.y",
             params![src_note_id, book_fp, page, x as f64, y as f64],
+        )?;
+        Ok(())
+    }
+
+    // -- web images -------------------------------------------------------------
+
+    pub fn cached_web_image(&self, url_hash: &str) -> Result<Option<WebImage>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT bytes, kind, fetched_at FROM web_images WHERE url_hash=?1",
+                params![url_hash],
+                |r| {
+                    Ok(WebImage {
+                        bytes: r.get(0)?,
+                        kind: r.get(1)?,
+                        fetched_at: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn set_web_image(
+        &self,
+        url: &str,
+        url_hash: &str,
+        bytes: &[u8],
+        kind: &str,
+        fetched_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO web_images (url_hash, url, bytes, kind, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (url_hash) DO UPDATE
+                SET bytes=excluded.bytes, kind=excluded.kind, fetched_at=excluded.fetched_at",
+            params![url_hash, url, bytes, kind, fetched_at],
         )?;
         Ok(())
     }
@@ -1038,5 +1097,105 @@ mod clone_tests {
             None,
             "a deleted source leaves no ghost slot"
         );
+    }
+}
+
+#[cfg(test)]
+mod web_image_tests {
+    use super::*;
+    use image::ImageEncoder;
+
+    fn temp_store() -> Store {
+        let dir = std::env::temp_dir().join(format!(
+            "marginal-webimg-test-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("t.db")).unwrap()
+    }
+
+    fn png() -> Vec<u8> {
+        let mut png: Vec<u8> = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png);
+        encoder
+            .write_image(&[80, 40, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        png
+    }
+
+    /// The cache round trips: a miss, a store, a hit with identical bytes,
+    /// and a refetch overwriting in place. No url-hash helper here — this
+    /// module also compiles into marginal-mcp, which has no webimage; the
+    /// hash function itself is tested where it lives.
+    #[test]
+    fn web_image_bytes_round_trip_through_the_store() {
+        let store = temp_store();
+        let url = "https://example.com/pic.png";
+        let hash = "hash-of-example-com-pic-png";
+        assert_eq!(store.cached_web_image(hash).unwrap(), None, "no ghost");
+
+        store
+            .set_web_image(url, hash, &png(), "png", 1000)
+            .unwrap();
+        let hit = store.cached_web_image(hash).unwrap().expect("cached");
+        assert_eq!(hit.bytes, png());
+        assert_eq!(hit.kind, "png");
+        assert_eq!(hit.fetched_at, 1000);
+
+        // a refetch (↻ on the pic) overwrites the row in place
+        store.set_web_image(url, hash, &[1, 2, 3], "jpeg", 2000).unwrap();
+        let hit = store.cached_web_image(hash).unwrap().expect("recached");
+        assert_eq!(hit.bytes, vec![1, 2, 3]);
+        assert_eq!(hit.kind, "jpeg");
+        assert_eq!(hit.fetched_at, 2000);
+    }
+
+    /// An `Image` note persists end to end like its Page sibling: the URL
+    /// travels inside the anchor JSON, the kind label stays that of the
+    /// external family, and the picture bytes live alone in their cache —
+    /// never inside the note.
+    #[test]
+    fn image_notes_round_trip_through_the_store() {
+        let store = temp_store();
+        store
+            .conn
+            .execute(
+                "INSERT INTO books (id, fingerprint, path, title, format, size_bytes, mtime)
+                 VALUES (1, 'fp-img', '/x', 'T', 'pdf', 0, 0)",
+                [],
+            )
+            .unwrap();
+        let anchor = crate::model::Anchor::ExtPostIt {
+            target: crate::model::LinkTarget::Image {
+                url: "https://example.com/pic.png".into(),
+            },
+            x: 0.5,
+            y: 0.5,
+            card: None,
+            card_s: None,
+            size: None,
+        };
+        store
+            .conn
+            .execute(
+                "INSERT INTO annotations (id, book_id, page, kind, anchor, body, color, created_at, updated_at)
+                 VALUES ('img-1', 1, 1, ?1, ?2, '', 'yellow', 0, 0)",
+                params![anchor.kind(), serde_json::to_string(&anchor).unwrap()],
+            )
+            .unwrap();
+        let back = store.annotations_for_book(1).unwrap();
+        assert_eq!(back.len(), 1);
+        let ann = &back[0];
+        assert_eq!(ann.anchor.kind(), "extpostit");
+        match &ann.anchor {
+            crate::model::Anchor::ExtPostIt { target, .. } => match target {
+                crate::model::LinkTarget::Image { url } => {
+                    assert_eq!(url, "https://example.com/pic.png");
+                }
+                _ => panic!("target changed shape"),
+            },
+            _ => panic!("anchor changed shape"),
+        }
     }
 }

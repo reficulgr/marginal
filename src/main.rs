@@ -10,6 +10,7 @@ mod scan;
 mod sidecar;
 mod store;
 mod theme;
+mod webimage;
 
 use anyhow::Result;
 

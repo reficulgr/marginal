@@ -15,6 +15,7 @@ use egui::epaint::TextShape;
 use crate::links::{self, LinkDialog};
 use crate::model::*;
 use crate::pdf::{DocInfo, MappedSpan, RenderJob, RenderResult, spawn_render_worker};
+use crate::webimage::Fetched;
 use crate::store::SharedStore;
 
 const MARGIN_STRIP_W: f32 = 250.0;
@@ -48,6 +49,31 @@ pub enum ArmMode {
     Flag,
     /// external page: pick another library book's page, pin it here
     Link,
+    /// external page, web flavor: paste a picture's address, same birth
+    WebImage,
+    /// external page, whole-site flavor: paste a page's address, its card
+    /// image lands (og:image; a generic uniform when the site has none)
+    WebPage,
+}
+
+/// Which plumbing pulls a web picture: the address already names a picture
+/// (one GET), or it names a page whose card image must be fished out first
+/// (a text GET, then the picture's GET).
+#[derive(Clone, Copy, PartialEq)]
+pub enum WebPull {
+    Image,
+    Page,
+}
+
+/// Which web arm the target picker stands on right now.
+#[derive(Clone, Copy, PartialEq)]
+pub enum PickArm {
+    /// a page of a library book
+    Page,
+    /// a picture pasted by address
+    Image,
+    /// a web page worn as its card image
+    WebPage,
 }
 
 /// The target picker for an external-page note: choose the book (search
@@ -60,6 +86,10 @@ pub struct LinkPick {
     span: Option<(u32, crate::pdf::MappedSpan)>,
     /// point-linked: the pin spot, normalized to the page
     pin: Option<[f32; 2]>,
+    /// which arm the picker stands on
+    arm: PickArm,
+    /// the pasted address (the web arms)
+    url: String,
     /// the whole library, loaded once when the picker opens
     all_books: Vec<BookMeta>,
     /// chosen target
@@ -68,6 +98,8 @@ pub struct LinkPick {
     search: String,
     /// the (fingerprint, page) whose preview render is out, and when
     preview_asked: Option<(String, u32, std::time::Instant)>,
+    /// the address whose preview fetch is out, and when (the web arms)
+    web_asked: Option<(String, std::time::Instant)>,
 }
 
 pub struct EditingNote {
@@ -191,6 +223,17 @@ pub struct Reader {
     thumb_inflight: Vec<std::sync::mpsc::Receiver<crate::pdf::ThumbOut>>,
     /// (fingerprint, page, quality) → when its last attempt failed
     thumb_failed: std::collections::HashMap<(String, u32, u32), std::time::Instant>,
+    /// web images pulled by address for `Image` link notes: url hash →
+    /// texture + last shown. The bytes themselves live in the store's
+    /// cache; this holds today's decoded paint.
+    image_cache: std::collections::HashMap<String, (egui::TextureHandle, std::time::Instant)>,
+    /// web-image fetches already asked (never asked twice in vain)
+    image_asked: std::collections::HashSet<String>,
+    /// web-image fetches whose answers are still out
+    image_inflight:
+        Vec<std::sync::mpsc::Receiver<(String, WebPull, std::result::Result<Fetched, String>)>>,
+    /// url hash → when its last fetch failed
+    image_failed: std::collections::HashMap<String, std::time::Instant>,
     /// library books behind link targets, resolved on demand: fingerprint
     /// → book, or None when the target's book left the library (dead link)
     linked_books: std::collections::HashMap<String, Option<BookMeta>>,
@@ -199,6 +242,9 @@ pub struct Reader {
     incoming: std::collections::HashMap<u32, Vec<crate::store::IncomingExt>>,
     /// bookmark tabs stuck on the pages' top edges (frosted slip, colored tip)
     flags: Vec<Flag>,
+    /// the strip's bookmark shelf, unrolled — folded back to its header
+    /// line by the chevron when the space is wanted; a session memory
+    flags_shelf_open: bool,
     /// last tip color picked — a real pack: you keep peeling the same flag
     last_flag_color: String,
     /// notes sidebar: every note & marginalia in book order, plus connections
@@ -383,11 +429,16 @@ impl Reader {
             thumb_cache: Default::default(),
             thumb_asked: Default::default(),
             thumb_inflight: Vec::new(),
+            image_cache: Default::default(),
+            image_asked: Default::default(),
+            image_inflight: Vec::new(),
+            image_failed: Default::default(),
             thumb_failed: Default::default(),
             linked_books: Default::default(),
             incoming: Default::default(),
             flags,
             last_flag_color: "red".into(),
+            flags_shelf_open: true,
             show_notes_panel: false,
             strip_focus: None,
             toolbar_bottom: 0.0,
@@ -645,6 +696,8 @@ impl Reader {
         self.poll_renders(ui.ctx());
         // same for the foreign-page thumbnails behind external-page notes
         self.poll_thumbs(ui.ctx());
+        // and for the web images behind pasted-image notes
+        self.poll_webimages(ui.ctx());
 
         // ctrl +/-/0 mirror the toolbar's + - and Fit buttons (the same
         // 1.15× steps; 0 = Fit: zoom 1 + pan re-centered). While a note is
@@ -843,6 +896,40 @@ impl Reader {
                     .clicked()
                 {
                     self.arm_or_link();
+                }
+                if ui
+                    .button(if self.link_pick.as_ref().is_some_and(|p| p.arm == PickArm::Image) {
+                        "🌐 picking…"
+                    } else if self.armed == Some(ArmMode::WebImage) {
+                        "🌐 click page…"
+                    } else {
+                        "🌐 Web image"
+                    })
+                    .on_hover_text(
+                        "with words held: the selection anchors it. else paste a picture's \
+                         web address — its image lands here like a page photo and the \
+                         library remembers it forever.",
+                    )
+                    .clicked()
+                {
+                    self.arm_or_web();
+                }
+                if ui
+                    .button(if self.link_pick.as_ref().is_some_and(|p| p.arm == PickArm::WebPage) {
+                        "📰 picking…"
+                    } else if self.armed == Some(ArmMode::WebPage) {
+                        "📰 click page…"
+                    } else {
+                        "📰 Web page"
+                    })
+                    .on_hover_text(
+                        "with words held: the selection anchors it. else paste a page's web \
+                         address — its card image (og:image) lands here like a page photo; \
+                         pages without one wear a generic picture.",
+                    )
+                    .clicked()
+                {
+                    self.arm_or_webpage();
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1479,6 +1566,8 @@ impl Reader {
                     Some(ArmMode::Margin) => "🗒 place here",
                     Some(ArmMode::Flag) => "🔖 stick here",
                     Some(ArmMode::Link) => "🔗 pick a page…",
+                    Some(ArmMode::WebImage) => "🌐 paste it here…",
+                    Some(ArmMode::WebPage) => "📰 paste it here…",
                     None => "",
                 };
                 ui.painter().text(
@@ -1553,11 +1642,13 @@ impl Reader {
         // right-click on held words: the quick-create menu (paper only —
         // cards and dots are later widgets and keep their own menus). Mid-
         // sweep or under a live handle drag there is nothing to offer.
-        if allow_clicks
-            && !span_drag_here
-            && self.selection.as_ref().map(|(p, _)| *p) == Some(page_no)
-        {
-            self.passage_context_menu(&resp);
+        // Bare paper with nothing held offers the create-here menu instead.
+        if allow_clicks && !span_drag_here {
+            if self.selection.as_ref().map(|(p, _)| *p) == Some(page_no) {
+                self.passage_context_menu(&resp, page_no, page_rect, postit_min);
+            } else if self.selection.is_none() && self.armed.is_none() {
+                self.page_context_menu(&resp, page_no, page_rect, postit_min);
+            }
         }
 
         // a live handle drag rides this page: the pointer's position asks
@@ -1800,7 +1891,21 @@ impl Reader {
         let Some(mode) = self.armed else { return };
         let nx = ((p.x - page_rect.left()) / page_rect.width()).clamp(0.0, 1.0);
         let ny = ((p.y - page_rect.top()) / page_rect.height()).clamp(0.0, 1.0);
+        self.place_at(mode, page_no, page_rect.width(), [nx, ny], default_size);
+    }
 
+    /// Where a birth lands once its mode decides — the armed click's one
+    /// step, driven with no arming by the paper's right-click "create
+    /// here" menu. A tab takes its page's address; a link records the pin
+    /// and opens its picker; everything else spawns at the point.
+    fn place_at(
+        &mut self,
+        mode: ArmMode,
+        page_no: u32,
+        page_w: f32,
+        at: [f32; 2],
+        default_size: [f32; 2],
+    ) {
         // a tab doesn't take a chosen spot: it takes its page's address —
         // the page's precise percentage along the top edge, the same math
         // as the ruler. A second tab on the same page hugs the first,
@@ -1809,9 +1914,9 @@ impl Reader {
         // themselves inward just enough to stay fully on the sheet.
         if mode == ArmMode::Flag {
             let now = now_secs();
-            let cw = tab_ribbon_w(page_rect.width());
+            let cw = tab_ribbon_w(page_w);
             let k = self.flags.iter().filter(|f| f.page == page_no).count();
-            let x = flag_station_x(page_no, self.page_count, page_rect.width(), cw, k);
+            let x = flag_station_x(page_no, self.page_count, page_w, cw, k);
             let flag = Flag {
                 id: uuid::Uuid::new_v4().to_string(),
                 page: page_no,
@@ -1836,10 +1941,19 @@ impl Reader {
         // where the pin will go — the target picker decides first, and
         // confirming births the note there
         if mode == ArmMode::Link {
-            self.open_link_picker(None, Some([nx, ny]), None);
+            self.open_link_picker(None, Some(at), None, PickArm::Page);
+            return;
+        }
+        if mode == ArmMode::WebImage {
+            self.open_link_picker(None, Some(at), None, PickArm::Image);
+            return;
+        }
+        if mode == ArmMode::WebPage {
+            self.open_link_picker(None, Some(at), None, PickArm::WebPage);
             return;
         }
 
+        let [nx, ny] = at;
         let anchor = match mode {
             ArmMode::PostIt => Anchor::PostIt {
                 x: nx,
@@ -1851,7 +1965,9 @@ impl Reader {
             ArmMode::Margin => Anchor::Margin { y: ny },
             // tabs and links already returned above
             ArmMode::Flag => unreachable!("flag placement returns early"),
-            ArmMode::Link => unreachable!("link placement opens the picker first"),
+            ArmMode::Link | ArmMode::WebImage | ArmMode::WebPage => {
+                unreachable!("link placement opens the picker first")
+            }
         };
         self.spawn_annotation(page_no, anchor);
     }
@@ -2234,6 +2350,249 @@ impl Reader {
         }
     }
 
+    // ==================================================================
+    // Web images
+    // ==================================================================
+
+    /// The texture behind a web link target, for the asking. The store's
+    /// cache answers without any network — a picture fetched once is
+    /// immortal. An address never seen goes down a throwaway thread
+    /// (its answer landing in `poll_webimages` like a pdfium render); a
+    /// page's address fished differently: text first, card image after.
+    /// None while it is in flight, failed, or not a real web address.
+    fn webimage_for(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        pull: WebPull,
+    ) -> Option<egui::TextureHandle> {
+        if crate::webimage::normalize(url).is_none() {
+            return None;
+        }
+        let hash = crate::webimage::url_hash(url);
+        if let Some((tex, shown)) = self.image_cache.get_mut(&hash) {
+            *shown = std::time::Instant::now();
+            return Some(tex.clone());
+        }
+        if self.image_failed.contains_key(&hash)
+            || self.image_asked.contains(&hash)
+            || self.image_inflight.len() >= 4
+        {
+            return None;
+        }
+        // the store remembers: decode straight from its cache, no network
+        let cached = crate::store::with_store(&self.store, |s| s.cached_web_image(&hash))
+            .ok()
+            .flatten();
+        if let Some(hit) = cached {
+            return self.decode_webimage(&hash, &hit.bytes, ctx, pull);
+        }
+        // down the wire: the answer rides a one-shot channel
+        let for_tx = url.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        match pull {
+            WebPull::Image => {
+                crate::webimage::fetch(url, move |res| {
+                    let _ = tx.send((for_tx, pull, res));
+                });
+            }
+            WebPull::Page => {
+                crate::webimage::fetch_page_card(url, move |res| {
+                    let _ = tx.send((for_tx, pull, res));
+                });
+            }
+        }
+        self.image_asked.insert(hash);
+        self.image_inflight.push(rx);
+        None
+    }
+
+    /// The texture for a page note — its card picture, or the generic
+    /// uniform the moment the site declines (no og:image, dead address,
+    /// still in flight): a desk card never shows a hole for a page.
+    fn webpage_tex(&mut self, ctx: &egui::Context, url: &str) -> egui::TextureHandle {
+        match self.webimage_for(ctx, url, WebPull::Page) {
+            Some(tex) => tex,
+            None => self.generic_page_tex(ctx),
+        }
+    }
+
+    /// The generic uniform: 16:9, the desk's own materials — charcoal
+    /// paper, its dot grid, an empty frame. Painted, never stored: it is
+    /// nobody's content.
+    fn generic_page_tex(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        let key = "generic-16x9";
+        if let Some((tex, shown)) = self.image_cache.get_mut(key) {
+            *shown = std::time::Instant::now();
+            return tex.clone();
+        }
+        let (w, h) = (800u32, 450u32);
+        let (base, ink, edge) = ([46u8, 44, 42], [70u8, 67, 64], [64u8, 61, 58]);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0u32..h {
+            for x in 0u32..w {
+                let i = ((y * w + x) * 4) as usize;
+                let [mut r, mut g, mut b] = base;
+                // the dot grid, intersections every 24px
+                let (dx, dy) = (x % 24, y % 24);
+                if (dx as i32 - 12).abs() <= 1 && (dy as i32 - 12).abs() <= 1 {
+                    [r, g, b] = ink;
+                }
+                // an empty frame, inset and 3px wide
+                let (fl, fr, ft, fb) = (60, w - 60, 52, h - 52);
+                if x >= fl && x < fr && y >= ft && y < fb
+                    && (x < fl + 3 || x >= fr - 3 || y < ft + 3 || y >= fb - 3)
+                {
+                    [r, g, b] = edge;
+                }
+                // the emblem: an empty circle and its small heart
+                let cx = x as f32 - w as f32 / 2.0;
+                let cy = y as f32 - h as f32 / 2.0;
+                let d = (cx * cx + cy * cy).sqrt();
+                if (d > 68.0 && d < 73.0) || d < 7.0 {
+                    [r, g, b] = ink;
+                }
+                px[i] = r;
+                px[i + 1] = g;
+                px[i + 2] = b;
+                px[i + 3] = 255;
+            }
+        }
+        let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
+        let tex = ctx.load_texture(key, color, egui::TextureOptions::LINEAR);
+        self.image_cache
+            .insert(key.to_string(), (tex.clone(), std::time::Instant::now()));
+        tex
+    }
+
+    /// Cached bytes → texture, recorded in the map. Very large pictures
+    /// shrink before they paint; the bytes in the store stay original. A
+    /// page's picture is composed onto an exact 16:9 mat, so the desk
+    /// card keeps the site-photo shape whatever aspect the card had.
+    fn decode_webimage(
+        &mut self,
+        hash: &str,
+        bytes: &[u8],
+        ctx: &egui::Context,
+        pull: WebPull,
+    ) -> Option<egui::TextureHandle> {
+        let (w, h, mut rgba) = crate::webimage::to_rgba(bytes).ok()?;
+        let (mut w, mut h) = (w as u32, h as u32);
+        const MAX_DIM: u32 = 2400;
+        if w.max(h) > MAX_DIM {
+            let s = MAX_DIM as f32 / w.max(h) as f32;
+            let nw = (w as f32 * s).max(1.0) as u32;
+            let nh = (h as f32 * s).max(1.0) as u32;
+            let img = image::RgbaImage::from_raw(w, h, rgba.clone())?;
+            let small = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+            rgba = small.into_raw();
+            (w, h) = (nw, nh);
+        }
+        if pull == WebPull::Page {
+            // the site-photo mat: charcoal bars carry the difference
+            // between the card's own aspect and the page note's 16:9
+            let (cw, ch) = (800u32, 450u32);
+            let src = image::RgbaImage::from_raw(w, h, rgba.clone())?;
+            let scale = (cw as f32 / w as f32).min(ch as f32 / h as f32);
+            let dw = ((w as f32 * scale) as u32).max(1).min(cw);
+            let dh = ((h as f32 * scale) as u32).max(1).min(ch);
+            let small = if (dw, dh) != (w, h) {
+                image::imageops::resize(&src, dw, dh, image::imageops::FilterType::Triangle)
+            } else {
+                src
+            };
+            let mut mat = image::RgbaImage::from_pixel(cw, ch, image::Rgba([53, 51, 48, 255]));
+            image::imageops::overlay(
+                &mut mat,
+                &small,
+                ((cw - dw) / 2) as i64,
+                ((ch - dh) / 2) as i64,
+            );
+            rgba = mat.into_raw();
+            (w, h) = (cw, ch);
+        }
+        let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        let tex = ctx.load_texture(
+            format!("marginal-image-{hash}"),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
+        self.image_cache
+            .insert(hash.to_string(), (tex.clone(), std::time::Instant::now()));
+        Some(tex)
+    }
+
+    /// Hand-retry a web image that failed (the ↻ on its placeholder).
+    fn retry_webimage(&mut self, url: &str) {
+        let hash = crate::webimage::url_hash(url);
+        self.image_asked.remove(&hash);
+        self.image_failed.remove(&hash);
+    }
+
+    /// Refetch on purpose: forget the cached paint too, so the next ask
+    /// really goes down the wire again (the store's bytes are replaced
+    /// when the new answer lands).
+    fn refresh_webimage(&mut self, url: &str) {
+        self.retry_webimage(url);
+        self.image_cache
+            .remove(&crate::webimage::url_hash(url));
+    }
+
+    /// A web image's last fetch failed? (drives the picker's retry button
+    /// and the dead-link red on caption strips)
+    fn webimage_failed_at(&self, url: &str) -> bool {
+        self.image_failed
+            .contains_key(&crate::webimage::url_hash(url))
+    }
+
+    /// Swap finished web-image fetches into the cache: bytes go to the
+    /// store (the never-fetched-again memory), pixels to the texture map.
+    fn poll_webimages(&mut self, ctx: &egui::Context) {
+        let mut keep = Vec::new();
+        let mut answers = Vec::new();
+        for rx in self.image_inflight.drain(..) {
+            match rx.try_recv() {
+                Ok(out) => answers.push(out),
+                Err(std::sync::mpsc::TryRecvError::Empty) => keep.push(rx),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        self.image_inflight = keep;
+        let mut repaint = false;
+        for (url, pull, res) in answers {
+            let hash = crate::webimage::url_hash(&url);
+            self.image_asked.remove(&hash); // the ask is over either way
+            match res {
+                Ok(f) => {
+                    let _ = crate::store::with_store(&self.store, |s| {
+                        s.set_web_image(&url, &hash, &f.bytes, &f.kind, now_secs())
+                    });
+                    self.decode_webimage(&hash, &f.bytes, ctx, pull);
+                    self.image_failed.remove(&hash);
+                    repaint = true;
+                }
+                Err(_) => {
+                    self.image_failed.insert(hash, std::time::Instant::now());
+                }
+            }
+        }
+        // pictures arrive big; keep only the freshest paints around
+        while self.image_cache.len() > 16 {
+            let Some(victim) = self
+                .image_cache
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.image_cache.remove(&victim);
+        }
+        if repaint {
+            ctx.request_repaint();
+        }
+    }
+
     fn poll_renders(&mut self, ctx: &egui::Context) {
         // drain first so note-birth (which touches &mut self) can't race
         // the channel borrow
@@ -2362,7 +2721,26 @@ impl Reader {
                         if let Some(mode) = self.await_arm.take() {
                             if let Some((_, sp)) = self.mapped.take() {
                                 if mode == ArmMode::Link {
-                                    self.open_link_picker(Some((page, sp)), None, None);
+                                    self.open_link_picker(
+                                        Some((page, sp)),
+                                        None,
+                                        None,
+                                        PickArm::Page,
+                                    );
+                                } else if mode == ArmMode::WebImage {
+                                    self.open_link_picker(
+                                        Some((page, sp)),
+                                        None,
+                                        None,
+                                        PickArm::Image,
+                                    );
+                                } else if mode == ArmMode::WebPage {
+                                    self.open_link_picker(
+                                        Some((page, sp)),
+                                        None,
+                                        None,
+                                        PickArm::WebPage,
+                                    );
                                 } else {
                                     self.create_text_note(mode, page, sp);
                                 }
@@ -2731,7 +3109,7 @@ impl Reader {
             ArmMode::Flag => return,
             // links born from words never reach this: the arm hands the
             // words to the target picker, which births the note itself
-            ArmMode::Link => return,
+            ArmMode::Link | ArmMode::WebImage | ArmMode::WebPage => return,
         };
         self.spawn_annotation(page, anchor);
         let _ = self.selection.take();
@@ -2801,7 +3179,7 @@ impl Reader {
         if let Some((page, _)) = self.selection.clone() {
             match (self.mapped.take(), self.await_arm.take()) {
                 (Some((p, span)), _) if p == page => {
-                    self.open_link_picker(Some((page, span)), None, None);
+                    self.open_link_picker(Some((page, span)), None, None, PickArm::Page);
                 }
                 _ => {
                     self.await_arm = Some(ArmMode::Link);
@@ -2818,27 +3196,35 @@ impl Reader {
 
     /// Open the target picker — for a fresh link (held words or an armed
     /// spot), or to re-target an existing note (edit mode preloads the
-    /// current target's book and page).
+    /// current target: its book and page, or its address on the right arm).
     fn open_link_picker(
         &mut self,
         span: Option<(u32, crate::pdf::MappedSpan)>,
         pin: Option<[f32; 2]>,
         edit: Option<AnnotationId>,
+        arm: PickArm,
     ) {
         self.armed = None;
         let all_books = crate::store::with_store(&self.store, |s| s.books()).unwrap_or_default();
-        let (mut book, mut page) = (None, 1u32);
+        let (mut book, mut page, mut url, mut is_arm) = (None, 1u32, String::new(), arm);
         if let Some(id) = &edit {
             if let Some(a) = self.fetch_annotation(id) {
-                if let Some(LinkTarget::Page {
-                    book: fp,
-                    page: p,
-                }) = a.anchor.ext_target()
-                {
-                    book = crate::store::with_store(&self.store, |s| s.book_by_fingerprint(fp))
-                        .ok()
-                        .flatten();
-                    page = *p;
+                match a.anchor.ext_target().cloned() {
+                    Some(LinkTarget::Page { book: fp, page: p }) => {
+                        book = crate::store::with_store(&self.store, |s| s.book_by_fingerprint(&fp))
+                            .ok()
+                            .flatten();
+                        page = p;
+                    }
+                    Some(LinkTarget::Image { url: u }) => {
+                        is_arm = PickArm::Image;
+                        url = u;
+                    }
+                    Some(LinkTarget::WebPage { url: u }) => {
+                        is_arm = PickArm::WebPage;
+                        url = u;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2846,12 +3232,56 @@ impl Reader {
             edit,
             span,
             pin,
+            arm: is_arm,
+            url,
             all_books,
             book,
             page,
             search: String::new(),
             preview_asked: None,
+            web_asked: None,
         });
+    }
+
+    /// The 🌐 arm: the same rules as the 🔗 arm, but the picker opens
+    /// straight on the paste-an-image arm. With no words, arm for
+    /// click-to-place — the pin lands where the page is clicked.
+    fn arm_or_web(&mut self) {
+        self.arm_or_web_pick(PickArm::Image);
+    }
+
+    /// The 📰 arm: the same birth again, straight on the paste-a-page arm.
+    fn arm_or_webpage(&mut self) {
+        self.arm_or_web_pick(PickArm::WebPage);
+    }
+
+    /// The shared body of both web arms (whichever arm stands open, the
+    /// words ride along or the pin waits for the page click).
+    fn arm_or_web_pick(&mut self, arm: PickArm) {
+        if self.link_pick.take().is_some() {
+            return;
+        }
+        let mode = match arm {
+            PickArm::Page => ArmMode::Link,
+            PickArm::Image => ArmMode::WebImage,
+            PickArm::WebPage => ArmMode::WebPage,
+        };
+        if let Some((page, _)) = self.selection.clone() {
+            match (self.mapped.take(), self.await_arm.take()) {
+                (Some((p, span)), _) if p == page => {
+                    self.open_link_picker(Some((page, span)), None, None, arm);
+                }
+                _ => {
+                    self.await_arm = Some(mode);
+                }
+            }
+            return;
+        }
+        self.armed = if self.armed == Some(mode) {
+            None
+        } else {
+            Some(mode)
+        };
     }
 
     /// Birth the link note once a target was picked: text-linked notes
@@ -3361,10 +3791,17 @@ impl Reader {
         bars: &mut Vec<(Annotation, Rect)>,
     ) {
         let Some(target) = ann.anchor.ext_target().cloned() else { return };
+        // a page of a library book (fingerprint, page), a picture pasted by
+        // address, or a web page worn as its card — three origins, one photo
+        let (web_url, web_pull): (Option<String>, WebPull) = match &target {
+            LinkTarget::Image { url } => (Some(url.clone()), WebPull::Image),
+            LinkTarget::WebPage { url } => (Some(url.clone()), WebPull::Page),
+            LinkTarget::Page { .. } => (None, WebPull::Image),
+            LinkTarget::Annotation(_) | LinkTarget::Url(_) => return,
+        };
         let (fp, tpage) = match &target {
             LinkTarget::Page { book, page } => (book.clone(), *page),
-            // non-page targets never reach here: the picker makes pages
-            _ => return,
+            _ => (String::new(), 0),
         };
         let (pin_xy, pin_movable) = match &ann.anchor {
             Anchor::ExtPostIt { x, y, .. } => ([*x, *y], true),
@@ -3382,19 +3819,57 @@ impl Reader {
         let user_slot = if self.facing { card_s_m } else { card_m };
         let [cx, cy] = user_slot.or(auto).unwrap_or([0.42, 0.0]);
 
-        let book_title = self.linked_book(&fp).map(|b| b.title);
-        let dead = book_title.is_none();
-        let label = format!(
-            "→ {} · p. {}",
-            book_title.clone().unwrap_or_else(|| "missing book".into()),
-            tpage
-        );
-
-        let tex = self.thumb_for(&fp, tpage, THUMB_CARD_Q);
-        let aspect = tex
-            .as_ref()
-            .map(|t| t.size_vec2().y / t.size_vec2().x)
-            .unwrap_or(1.414);
+        let (book_title, label, tex, aspect) = if let Some(url) = &web_url {
+            // a web note: its strip names the host. A picture is the
+            // picture; a page wears its card image — or the generic
+            // uniform the moment the site declines one
+            let tex = match web_pull {
+                WebPull::Page => Some(self.webpage_tex(ui.ctx(), url)),
+                WebPull::Image => self.webimage_for(ui.ctx(), url, WebPull::Image),
+            };
+            let default_aspect = match web_pull {
+                WebPull::Page => 9.0 / 16.0,
+                WebPull::Image => 0.75,
+            };
+            let aspect = tex
+                .as_ref()
+                .map(|t| t.size_vec2().y / t.size_vec2().x)
+                .unwrap_or(default_aspect);
+            (
+                None,
+                format!("→ 🌐 {}", crate::webimage::host_of(url)),
+                tex,
+                aspect,
+            )
+        } else {
+            let book_title = self.linked_book(&fp).map(|b| b.title);
+            let label = format!(
+                "→ {} · p. {}",
+                book_title.clone().unwrap_or_else(|| "missing book".into()),
+                tpage
+            );
+            let tex = self.thumb_for(&fp, tpage, THUMB_CARD_Q);
+            let aspect = tex
+                .as_ref()
+                .map(|t| t.size_vec2().y / t.size_vec2().x)
+                .unwrap_or(1.414);
+            (book_title, label, tex, aspect)
+        };
+        let dead = if web_url.is_some() {
+            // only plain web images read red when their fetch has failed —
+            // a page note always wears *something*, that is the point
+            web_pull == WebPull::Image
+                && web_url
+                    .as_ref()
+                    .is_some_and(|u| self.webimage_failed_at(u))
+        } else {
+            book_title.is_none()
+        };
+        let label_ink = if dead {
+            Color32::from_rgb(232, 120, 110)
+        } else {
+            Color32::from_rgb(216, 210, 200)
+        };
         let pad = 4.0;
         // width is the only user dimension left; the photo's height is
         // always the page's own — a link card never stretches the page
@@ -3451,7 +3926,8 @@ impl Reader {
         let pin_radius = if pin_resp.hovered() || pin_resp.dragged() { 6.0 } else { 4.0 };
         ui.painter().circle_filled(pin_pos, pin_radius, EXT_CLIP);
 
-        // the page, laid down — on the desk it casts its shadow
+        // the photo, laid down — on the desk it casts its shadow
+        // (a missing picture keeps its quiet placeholder)
         let shadow = self.ensure_shadow(ui.ctx());
         paint_page_photo(
             &ui.painter().clone(),
@@ -3461,11 +3937,7 @@ impl Reader {
             tilt_angle_for(ann.id.clone()),
             lifted,
             &label,
-            if dead {
-                Color32::from_rgb(232, 120, 110)
-            } else {
-                Color32::from_rgb(216, 210, 200)
-            },
+            label_ink,
             strip_h,
         );
 
@@ -3910,15 +4382,78 @@ impl Reader {
     /// Right-click on any note — desk or sidebar — duplicates or deletes it.
     fn note_context_menu(&mut self, ann: &Annotation, resp: &egui::Response) {
         resp.context_menu(|ui| {
+            // the pull of a web note's picture — none for library pages
+            let web_target: Option<(String, WebPull)> = match ann.anchor.ext_target() {
+                Some(LinkTarget::Image { url }) => Some((url.clone(), WebPull::Image)),
+                Some(LinkTarget::WebPage { url }) => Some((url.clone(), WebPull::Page)),
+                _ => None,
+            };
             if ann.anchor.ext_target().is_some()
                 && ui
                     .button("Change target")
-                    .on_hover_text("point this link at another book's page")
+                    .on_hover_text("re-point this link — another book's page, an image, a site")
                     .clicked()
             {
-                self.open_link_picker(None, None, Some(ann.id.clone()));
+                let arm = match ann.anchor.ext_target() {
+                    Some(LinkTarget::Image { .. }) => PickArm::Image,
+                    Some(LinkTarget::WebPage { .. }) => PickArm::WebPage,
+                    _ => PickArm::Page,
+                };
+                self.open_link_picker(None, None, Some(ann.id.clone()), arm);
                 ui.close();
                 ui.ctx().request_repaint();
+            }
+            if let Some((url, pull)) = &web_target
+                && ui
+                    .button("↻ Reload picture")
+                    .on_hover_text(if *pull == WebPull::Page {
+                        "look again for the page's card image; the desk keeps the answer"
+                    } else {
+                        "fetch the picture again; the desk keeps the answer"
+                    })
+                    .clicked()
+            {
+                self.refresh_webimage(url);
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            // the note's paper: the five note tones, the same row the
+            // tabs' tip menu carries — the one property nothing could
+            // change before
+            let recolorable = matches!(
+                ann.anchor.kind(),
+                "postit" | "textpin" | "extpostit" | "exttextpin"
+            );
+            if recolorable {
+                let mut picked: Option<String> = None;
+                ui.horizontal(|row| {
+                    row.weak("color:");
+                    for (name, rgb) in crate::model::NOTE_COLORS {
+                        let is_now = name == &ann.color;
+                        if row
+                            .button(
+                                egui::RichText::new(if is_now { "◆" } else { "■" })
+                                    .color(Color32::from_rgb(rgb[0], rgb[1], rgb[2])),
+                            )
+                            .clicked()
+                        {
+                            picked = Some(name.to_string());
+                        }
+                    }
+                });
+                if let Some(name) = picked {
+                    if let Some(mut a) = self.fetch_annotation(&ann.id) {
+                        a.color = name;
+                        a.updated_at = now_secs();
+                        self.save_annotation(a);
+                    }
+                    ui.close();
+                    ui.ctx().request_repaint();
+                }
+            }
+            if !ann.body.trim().is_empty() && ui.button("📋 Copy note text").clicked() {
+                ui.ctx().copy_text(ann.body.clone());
+                ui.close();
             }
             if ann.anchor.ext_target().is_some()
                 && ui.button("Edit caption").clicked()
@@ -3949,10 +4484,17 @@ impl Reader {
     }
 
     /// Right-click on held words: quick-create from the selection — the
-    /// same three births the bar buttons offer, taken by the very same
-    /// methods (a mapping still in flight is claimed and fulfilled on
-    /// arrival, exactly as the bar buttons do it).
-    fn passage_context_menu(&mut self, resp: &egui::Response) {
+    /// same births the bar buttons offer, taken by the very same methods
+    /// (a mapping still in flight is claimed and fulfilled on arrival,
+    /// exactly as the bar buttons do it). Extras: a tab for the page you
+    /// are on, and the passage's words on the clipboard.
+    fn passage_context_menu(
+        &mut self,
+        resp: &egui::Response,
+        page_no: u32,
+        page_rect: Rect,
+        postit_min: [f32; 2],
+    ) {
         resp.context_menu(|ui| {
             if ui
                 .button("📌 Create Post-it")
@@ -3978,6 +4520,121 @@ impl Reader {
                 .clicked()
             {
                 self.arm_or_link();
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            if ui
+                .button("🌐 Link web image")
+                .on_hover_text("paste a picture's address, anchored to these words")
+                .clicked()
+            {
+                self.arm_or_web();
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            if ui
+                .button("📰 Link web page")
+                .on_hover_text("paste a site's address — its card image, anchored to these words")
+                .clicked()
+            {
+                self.arm_or_webpage();
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            ui.separator();
+            if ui
+                .button("🔖 Bookmark this page")
+                .on_hover_text("a tab at this page's top edge, named as it takes")
+                .clicked()
+            {
+                self.place_at(ArmMode::Flag, page_no, page_rect.width(), [0.5, 0.0], postit_min);
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            let has_quote = self
+                .mapped
+                .as_ref()
+                .is_some_and(|(pg, s)| *pg == page_no && !s.quote.trim().is_empty());
+            if has_quote && ui.button("📋 Copy the passage").clicked() {
+                if let Some((_, span)) = self.mapped.as_ref() {
+                    ui.ctx().copy_text(span.quote.clone());
+                }
+                ui.close();
+            }
+        });
+    }
+
+    /// Right-click on bare paper — nothing held, nothing armed: the
+    /// create-here menu. Every toolbar placement delivered at the pointer,
+    /// so a note never demands the trip up top; links record the pin where
+    /// the pointer was and open their picker.
+    fn page_context_menu(
+        &mut self,
+        resp: &egui::Response,
+        page_no: u32,
+        page_rect: Rect,
+        postit_min: [f32; 2],
+    ) {
+        resp.context_menu(|ui| {
+            let Some(p) = resp
+                .interact_pointer_pos()
+                .or_else(|| resp.hover_pos())
+            else {
+                return;
+            };
+            let at = norm_page_pt(p, page_rect);
+            if ui
+                .button("📌 Post-it here")
+                .on_hover_text("a fresh note at this very spot")
+                .clicked()
+            {
+                self.place_at(ArmMode::PostIt, page_no, page_rect.width(), at, postit_min);
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            if ui
+                .button("🗒 Marginalia here")
+                .on_hover_text("chalk beside the page, at this height")
+                .clicked()
+            {
+                self.place_at(ArmMode::Margin, page_no, page_rect.width(), at, postit_min);
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            if ui
+                .button("🔖 Tab")
+                .on_hover_text("a bookmark tab, at its page's address")
+                .clicked()
+            {
+                self.place_at(ArmMode::Flag, page_no, page_rect.width(), at, postit_min);
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            ui.separator();
+            if ui
+                .button("🔗 External page here")
+                .on_hover_text("the pin lands here; the picker decides the target")
+                .clicked()
+            {
+                self.open_link_picker(None, Some(at), None, PickArm::Page);
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            if ui
+                .button("🌐 Web image here")
+                .on_hover_text("paste a picture's address; the pin lands here")
+                .clicked()
+            {
+                self.open_link_picker(None, Some(at), None, PickArm::Image);
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+            if ui
+                .button("📰 Web page here")
+                .on_hover_text("paste a page's address; the pin lands here")
+                .clicked()
+            {
+                self.open_link_picker(None, Some(at), None, PickArm::WebPage);
                 ui.close();
                 ui.ctx().request_repaint();
             }
@@ -4231,6 +4888,14 @@ impl Reader {
     /// ordered by reading position. Moving pins on the desk re-orders
     /// the strip.
     fn notes_body(&mut self, ui: &mut Ui) {
+        // the pinned bookmark shelf first (never scrolls away): a fixed
+        // signpost between the strip's edge and the scrolling film
+        if !self.flags.is_empty() {
+            self.bookmark_shelf(ui);
+            ui.add_space(4.0);
+            ui.separator();
+        }
+
         ui.add_space(6.0);
         ui.heading("Notes in book order");
         ui.add_space(4.0);
@@ -4257,22 +4922,6 @@ impl Reader {
                 mouse_wheel: true,
             })
             .show(ui, |ui| {
-            // bookmarks first: the pages you tagged, tabs lying flat, tips
-            // toward the spine. Click jumps to the page.
-            if !self.flags.is_empty() {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("🔖 Bookmarks")
-                        .strong()
-                        .color(crate::theme::CHAPTER_MARK),
-                );
-                ui.add_space(2.0);
-                for flag in self.flags.clone() {
-                    self.sidebar_flag(ui, &flag);
-                }
-                ui.add_space(10.0);
-            }
-
             let mut last_page: Option<u32> = None;
             for ann in &anns {
                 // page group headers — a thin amber chapter-rule
@@ -4386,23 +5035,95 @@ impl Reader {
         });
     }
 
+    /// The pinned bookmark shelf: one quiet header bar with its chevron,
+    /// then the flat tabs. It never scrolls away — only the notes film
+    /// below it rides the wheel. When the tabs outnumber the room, the
+    /// shelf's own small window takes over (capped near half the strip,
+    /// the same dead-drag wheel rule as the film), so the notes region
+    /// below never disappears. The chevron folds the whole shelf back
+    /// down to its single header line for a pass where the tabs are
+    /// furniture you'd rather not see.
+    fn bookmark_shelf(&mut self, ui: &mut Ui) {
+        let opening: bool = self.flags_shelf_open;
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            let title = format!(
+                "{} 🔖 Bookmarks · {}",
+                if opening { "▾" } else { "▸" },
+                self.flags.len()
+            );
+            if ui
+                .add(egui::Button::new(
+                    egui::RichText::new(title)
+                        .strong()
+                        .color(crate::theme::CHAPTER_MARK),
+                ))
+                .clicked()
+            {
+                self.flags_shelf_open = !opening;
+                ui.ctx().request_repaint();
+            }
+        });
+
+        if !opening {
+            return;
+        }
+        // the tabs' own window: grows with the tabs, capped near half the
+        // strip so a shelf of tall tabs can never swallow the notes
+        let cap = (ui.available_height() * 0.5).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("bookmark-shelf")
+            .auto_shrink([false, true])
+            .max_height(cap)
+            .scroll_source(egui::containers::scroll_area::ScrollSource {
+                scroll_bar: true,
+                drag: egui::containers::scroll_area::DragScroll::Never,
+                mouse_wheel: true,
+            })
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                for flag in self.flags.clone() {
+                    self.sidebar_flag(ui, &flag);
+                }
+                ui.add_space(4.0);
+            });
+    }
+
     /// One sidebar bookmark tab: THE tab - the same paper as the page's,
     /// fallen over flat (the post-its' rule: sidebar tiles are the desk
     /// object, pinned to the strip). Colored tip at the west end toward the
     /// spine, same frost, crease, tongue shadow and per-tab wobble; the
     /// title lies down with it and reads left-to-right upright, 14pt Rock
-    /// Salt like every other ink in the strip. Pencil & bin ride the hover;
-    /// the pencil opens the same inline editor on the tab's page.
+    /// Salt like every other ink in the strip — the ink never shrinks: a
+    /// long title wraps onto extra lines and the slip grows taller to
+    /// hold them, the strip's law everywhere else. Pencil & bin ride the
+    /// hover; the pencil opens the same inline editor on the tab's page.
     fn sidebar_flag(&mut self, ui: &mut Ui, flag: &Flag) {
         let w = (ui.available_width() - 8.0).max(120.0);
         let editing = self.editing.as_ref().map(|e| e.id == flag.id).unwrap_or(false);
 
+        // the title at full height first: its lines decide the slip's
+        // thickness — the strip's ink keeps its size, the paper grows
+        let empty = flag.label.trim().is_empty();
+        let title = if empty {
+            "untitled".to_string()
+        } else {
+            flag.label.trim().to_string()
+        };
+        let font = crate::theme::note_font();
+
         // the tab lying down: a quarter-turn of the page object, tip west,
         // at the book's own proportions with 50% more runway: the ink is
         // left-aligned, starting at the tongue and running downstream.
-        let ribbon = 24.0;
-        let body_len = ribbon * 3.5 * 1.5;
+        let ribbon0 = 24.0;
+        let body_len = ribbon0 * 3.5 * 1.5;
         let tip_len = body_len * 0.34;
+        let max_len = body_len - 16.0;
+        let lines = wrap_ink(ui, &title, &font, max_len);
+        let n = lines.len().max(1) as f32;
+        // the slip's thickness: a first line rides the same 24pt slip as
+        // ever; every extra line of full-height ink adds 16pt of paper
+        let ribbon = (ribbon0).max(22.0 + (n - 1.0) * 16.0);
         let h = ribbon + 10.0; // the row hugs the slip
         let (rect, resp) = ui.allocate_exact_size(vec2(w, h), egui::Sense::click());
         let pivot = pos2(rect.left() + tip_len, rect.center().y);
@@ -4412,45 +5133,22 @@ impl Reader {
         let lay = -std::f32::consts::FRAC_PI_2 + wobble;
         paint_tab(ui, flag, pivot, ribbon, body_len, tip_len, lay, false, true, 0.0);
 
-        // the strip's ink starts AT the tip and runs downstream — left-
-        // aligned like a pen touching the sticker's base edge; shrink to
-        // fit within the paper
-        let empty = flag.label.trim().is_empty();
-        let title = if empty {
-            "untitled".to_string()
-        } else {
-            flag.label.trim().to_string()
-        };
-        let mut g = ui.painter().layout_no_wrap(
-            title.clone(),
-            crate::theme::note_font(),
-            Color32::TRANSPARENT,
-        );
-        let mut len = g.size().x;
-        let max_len = body_len - 16.0;
-        if len > max_len && len > 0.0 {
-            let font = egui::FontId::new(
-                (crate::theme::note_font().size * max_len / len).max(6.0),
-                crate::theme::note_font().family.clone(),
-            );
-            g = ui.painter().layout_no_wrap(title.clone(), font, Color32::TRANSPARENT);
-            len = g.size().x;
-        }
         let r_lay = egui::emath::Rot2::from_angle(lay);
-        let anchor = pivot + r_lay * vec2(0.0, 8.0 + len * 0.5);
-        paint_text_rotated(
-            ui,
-            anchor,
-            0.0,
-            &title,
-            crate::theme::note_font(),
-            max_len,
-            if empty {
-                Color32::from_rgba_unmultiplied(62, 64, 70, 170)
-            } else {
-                Color32::from_rgb(56, 58, 64)
-            },
-        );
+        let ink = if empty {
+            Color32::from_rgba_unmultiplied(62, 64, 70, 170)
+        } else {
+            Color32::from_rgb(56, 58, 64)
+        };
+        // each line rides the slip at full height, extra lines stacked
+        // across the paper with the block centered on it, first line on top
+        for (k, line) in lines.into_iter().enumerate() {
+            let g = ui
+                .painter()
+                .layout_no_wrap(line.clone(), font.clone(), Color32::TRANSPARENT);
+            let cross = ((n - 1.0) * 0.5 - k as f32) * 16.0;
+            let anchor = pivot + r_lay * vec2(cross, 8.0 + g.size().x * 0.5);
+            paint_text_rotated(ui, anchor, 0.0, &line, font.clone(), max_len, ink);
+        }
 
         // the page chip: small print at the slip's far end, over the frost
         ui.painter().text(
@@ -4662,43 +5360,70 @@ impl Reader {
             .map(|g| slip_top + g.size().y + 3.0) // from the tile's top edge
             .unwrap_or(0.0);
 
-        let (fp, tpage) = match ann.anchor.ext_target() {
-            Some(LinkTarget::Page { book, page }) => (Some(book.clone()), *page),
-            _ => (None, 0),
+        let (fp, tpage, web_url, web_pull) = match ann.anchor.ext_target() {
+            Some(LinkTarget::Page { book, page }) => {
+                (Some(book.clone()), *page, None, WebPull::Image)
+            }
+            Some(LinkTarget::Image { url }) => (None, 0, Some(url.clone()), WebPull::Image),
+            Some(LinkTarget::WebPage { url }) => (None, 0, Some(url.clone()), WebPull::Page),
+            _ => (None, 0, None, WebPull::Image),
         };
         let mut title: Option<String> = None;
         if let Some(fp) = &fp {
             title = self.linked_book(fp).map(|b| b.title);
         }
+        // the tile's strip: the destination's name — a page of a book, or
+        // the host behind a pasted picture or web page
         let label = match ann.anchor.ext_target() {
             Some(LinkTarget::Page { page, .. }) => format!(
                 "→ {} · p. {}",
                 title.clone().unwrap_or_else(|| "missing book".into()),
                 page
             ),
+            Some(LinkTarget::Image { url }) | Some(LinkTarget::WebPage { url }) => {
+                format!("→ 🌐 {}", crate::webimage::host_of(url))
+            }
             Some(other) => crate::links::describe(other),
             None => "→ ?".into(),
         };
 
-        let tex = match &fp {
-            Some(fp) => self.thumb_for(fp, tpage, THUMB_CARD_Q),
-            None => None,
+        let tex = if let Some(url) = &web_url {
+            match web_pull {
+                WebPull::Page => Some(self.webpage_tex(ui.ctx(), url)),
+                WebPull::Image => self.webimage_for(ui.ctx(), url, WebPull::Image),
+            }
+        } else {
+            match &fp {
+                Some(fp) => self.thumb_for(fp, tpage, THUMB_CARD_Q),
+                None => None,
+            }
+        };
+        let default_aspect = if web_pull == WebPull::Page && web_url.is_some() {
+            9.0 / 16.0
+        } else if web_url.is_some() {
+            0.75
+        } else {
+            1.414
         };
         let aspect = tex
             .as_ref()
             .map(|t| t.size_vec2().y / t.size_vec2().x)
-            .unwrap_or(1.414);
+            .unwrap_or(default_aspect);
         let photo_w = text_w - 12.0;
         let strip_h = 18.0;
         let photo_h = photo_w * aspect;
         let cap = if ann.body.trim().is_empty() {
             None
         } else {
+            // the ink bakes dark NOW: egui's galley fallback fires only on
+            // PLACEHOLDER, never on a transparent galley — a caption baked
+            // transparent here painted invisible (the desk's chit bakes and
+            // shows; the strip showed blank space)
             Some(crate::theme::layout_note(
                 ui,
                 ann.body.as_str(),
                 text_w,
-                Color32::TRANSPARENT,
+                Color32::from_rgb(40, 40, 40),
             ))
         };
         let cap_h = cap.as_ref().map(|g| g.size().y + 2.0 * pad).unwrap_or(0.0);
@@ -4725,7 +5450,10 @@ impl Reader {
             pos2(rect.left() + 6.0 + (text_w - photo_w) * 0.5, rect.top() + excerpt_h + 3.0),
             vec2(photo_w, photo_h),
         );
-        let label_ink = if fp.is_some() && title.is_none() {
+        let label_ink = if (fp.is_some() && title.is_none())
+            || (web_pull == WebPull::Image
+                && web_url.as_ref().is_some_and(|u| self.webimage_failed_at(u)))
+        {
             Color32::from_rgb(232, 120, 110)
         } else {
             Color32::from_rgb(216, 210, 200)
@@ -4941,10 +5669,13 @@ impl Reader {
         let mut confirmed = false;
 
         egui::Window::new(
-            egui::RichText::new(if pick.edit.is_some() {
-                "Change target page"
-            } else {
-                "Link to a page"
+            egui::RichText::new(match pick.arm {
+                PickArm::Page if pick.edit.is_some() => "Change target page",
+                PickArm::Image if pick.edit.is_some() => "Change target image",
+                PickArm::WebPage if pick.edit.is_some() => "Change target page (web)",
+                PickArm::Image => "Link a web image",
+                PickArm::WebPage => "Link a web page",
+                PickArm::Page => "Link to a page",
             })
             .strong(),
         )
@@ -4961,6 +5692,123 @@ impl Reader {
                     let (pr, _) = ui.allocate_exact_size(vec2(pw, ph), egui::Sense::hover());
                     ui.painter()
                         .rect_filled(pr, 4.0, Color32::from_rgb(28, 26, 24));
+                    if pick.arm != PickArm::Page {
+                        // the pasted address's own preview: its texture once
+                        // the store or the wire produces it (a page's fetch
+                        // fishes its card image out of the site's HTML)
+                        let pull = match pick.arm {
+                            PickArm::WebPage => WebPull::Page,
+                            _ => WebPull::Image,
+                        };
+                        let paste_hint = match pick.arm {
+                            PickArm::WebPage => "paste a page's address",
+                            _ => "paste a link to a picture",
+                        };
+                        match crate::webimage::normalize(&pick.url) {
+                            None => {
+                                ui.painter().text(
+                                    pr.center(),
+                                    Align2::CENTER_CENTER,
+                                    paste_hint,
+                                    FontId::proportional(12.0),
+                                    Color32::from_rgb(180, 170, 160),
+                                );
+                            }
+                            Some(url) => {
+                                if pick.url != url {
+                                    ui.painter().text(
+                                        pr.center(),
+                                        Align2::CENTER_CENTER,
+                                        paste_hint,
+                                        FontId::proportional(12.0),
+                                        Color32::from_rgb(180, 170, 160),
+                                    );
+                                } else if let Some(tex) =
+                                    self.webimage_for(ui.ctx(), &url, pull)
+                                {
+                                    let ts = tex.size_vec2();
+                                    let s = ((pr.width() - 14.0) / ts.x)
+                                        .min((pr.height() - 14.0) / ts.y);
+                                    ui.painter().image(
+                                        tex.id(),
+                                        Rect::from_center_size(pr.center(), ts * s),
+                                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                    ui.painter().text(
+                                        pr.center() + vec2(0.0, pr.height() * 0.5 - 30.0),
+                                        Align2::CENTER_CENTER,
+                                        format!("🌐 {}", crate::webimage::host_of(&url)),
+                                        FontId::proportional(11.0),
+                                        Color32::from_rgb(180, 170, 160),
+                                    );
+                                } else if self.webimage_failed_at(&url) {
+                                    if pull == WebPull::Page {
+                                        // no card, or a dead address: the note
+                                        // still lands — wearing the uniform
+                                        let tex = self.generic_page_tex(ui.ctx());
+                                        let ts = tex.size_vec2();
+                                        let s = ((pr.width() - 14.0) / ts.x)
+                                            .min((pr.height() - 14.0) / ts.y);
+                                        ui.painter().image(
+                                            tex.id(),
+                                            Rect::from_center_size(pr.center() - vec2(0.0, 14.0), ts * s * 0.9),
+                                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                        ui.painter().text(
+                                            pr.center() + vec2(0.0, pr.height() * 0.5 - 44.0),
+                                            Align2::CENTER_CENTER,
+                                            "no card image — it will wear the generic",
+                                            FontId::proportional(11.0),
+                                            Color32::from_rgb(180, 170, 160),
+                                        );
+                                    } else {
+                                        ui.painter().text(
+                                            pos2(pr.center().x, pr.center().y - 12.0),
+                                            Align2::CENTER_CENTER,
+                                            "could not fetch that picture",
+                                            FontId::proportional(12.0),
+                                            Color32::from_rgb(180, 170, 160),
+                                        );
+                                    }
+                                    let btn = egui::Button::new("↻ try again").small();
+                                    if ui
+                                        .put(
+                                            Rect::from_center_size(
+                                                pr.center() + vec2(0.0, 18.0),
+                                                vec2(96.0, 22.0),
+                                            ),
+                                            btn,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.retry_webimage(&url);
+                                    }
+                                } else {
+                                    // in flight: a patient fill ring (pages
+                                    // fish two downloads, so they may run long)
+                                    let budget = if pull == WebPull::Page { 12.0 } else { 4.0 };
+                                    let started = pick
+                                        .web_asked
+                                        .as_ref()
+                                        .and_then(|(u, at)| (u == &url).then_some(*at))
+                                        .unwrap_or_else(std::time::Instant::now);
+                                    let frac = (started.elapsed().as_secs_f32() / budget).min(0.9);
+                                    ui.ctx()
+                                        .request_repaint_after(std::time::Duration::from_millis(60));
+                                    paint_fill_ring(
+                                        ui.painter(),
+                                        pr.center(),
+                                        14.0,
+                                        frac,
+                                        Color32::from_black_alpha(60),
+                                        Color32::from_rgb(120, 150, 180),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
                     match (&pick.preview_asked, &pick.book) {
                         (Some((fp, page, started)), _) => {
                             if self.thumb_failed_at(fp, *page, THUMB_PREVIEW_Q) {
@@ -5024,11 +5872,47 @@ impl Reader {
                             );
                         }
                     }
+                    }
                 });
 
-                // ---------- the library column ----------
+                // ---------- the library column, or the paste field ----------
                 ui.vertical(|ui| {
                     ui.set_min_width(320.0);
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut pick.arm, PickArm::Page, "→ A page");
+                        ui.radio_value(&mut pick.arm, PickArm::Image, "→ A web image");
+                        ui.radio_value(&mut pick.arm, PickArm::WebPage, "→ A web page");
+                    });
+                    ui.separator();
+                    if pick.arm != PickArm::Page {
+                        ui.horizontal(|ui| {
+                            ui.label("address");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut pick.url)
+                                        .hint_text(match pick.arm {
+                                            PickArm::WebPage => "https://…  paste a page's address",
+                                            _ => "https://…  paste a link to a picture",
+                                        })
+                                        .desired_width(255.0),
+                                )
+                                .changed()
+                            {
+                                pick.web_asked = None;
+                            }
+                        });
+                        ui.add_space(180.0);
+                        ui.weak(match pick.arm {
+                            PickArm::WebPage => {
+                                "the page's card image lands here like a photo — pages \
+                                 without one wear a generic picture"
+                            }
+                            _ => {
+                                "the picture lands here like a page photo — pasted in, \
+                                 remembered forever"
+                            }
+                        });
+                    } else {
                     ui.horizontal(|ui| {
                         ui.label("search");
                         ui.text_edit_singleline(&mut pick.search);
@@ -5116,11 +6000,18 @@ impl Reader {
                             pick.preview_asked = None;
                         }
                     });
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let armed_ok = pick.book.is_some();
+                        let armed_ok = if pick.arm == PickArm::Page {
+                            pick.book.is_some()
+                        } else {
+                            crate::webimage::normalize(&pick.url).is_some()
+                        };
                         let go = egui::RichText::new(if pick.edit.is_some() {
                             "Relink"
+                        } else if pick.arm != PickArm::Page {
+                            "Place it"
                         } else {
                             "Link it"
                         })
@@ -5142,32 +6033,64 @@ impl Reader {
         // the (book, page) ask for the preview render, once it settles.
         // A failed ask leaves its state alone — the ↻ button in the pane
         // clears it and the very next pass re-arms the render.
-        if let Some(b) = &pick.book {
-            let want = (b.fingerprint.clone(), pick.page);
-            let need_ask = match &pick.preview_asked {
-                None => true,
-                Some((fp, page, _)) => fp != &want.0 || page != &want.1,
-            };
-            if need_ask && !self.thumb_failed_at(&want.0, want.1, THUMB_PREVIEW_Q) {
-                self.thumb_for(&want.0, want.1, THUMB_PREVIEW_Q);
-                pick.preview_asked = Some((want.0, want.1, std::time::Instant::now()));
+        if pick.arm == PickArm::Page {
+            if let Some(b) = &pick.book {
+                let want = (b.fingerprint.clone(), pick.page);
+                let need_ask = match &pick.preview_asked {
+                    None => true,
+                    Some((fp, page, _)) => fp != &want.0 || page != &want.1,
+                };
+                if need_ask && !self.thumb_failed_at(&want.0, want.1, THUMB_PREVIEW_Q) {
+                    self.thumb_for(&want.0, want.1, THUMB_PREVIEW_Q);
+                    pick.preview_asked = Some((want.0, want.1, std::time::Instant::now()));
+                }
+            }
+        } else {
+            // the paste's own fetch: warm it the moment the address is a
+            // valid one — the preview above rides the same call
+            if let Some(url) = crate::webimage::normalize(&pick.url) {
+                if !self.webimage_failed_at(&url) {
+                    let pull = match pick.arm {
+                        PickArm::WebPage => WebPull::Page,
+                        _ => WebPull::Image,
+                    };
+                    self.webimage_for(ui.ctx(), &url, pull);
+                    if pick.web_asked.as_ref().map(|(u, _)| u != &url).unwrap_or(true) {
+                        pick.web_asked = Some((url, std::time::Instant::now()));
+                    }
+                }
             }
         }
 
-        if confirmed && pick.book.is_some() {
-            // consume right away — the window would swallow a flag held
-            // for a frame, and the frame is exactly where it died before
-            let b = pick.book.as_ref().unwrap();
-            let target = crate::model::LinkTarget::Page {
-                book: b.fingerprint.clone(),
-                page: pick.page,
+        if confirmed {
+            let target = match pick.arm {
+                // a pasted picture: its normalized address is the target
+                PickArm::Image => {
+                    crate::webimage::normalize(&pick.url).map(|url| LinkTarget::Image { url })
+                }
+                // a web page: same shape, different plumbing (the desk
+                // wears its card image, or the generic uniform)
+                PickArm::WebPage => {
+                    crate::webimage::normalize(&pick.url).map(|url| LinkTarget::WebPage { url })
+                }
+                PickArm::Page => pick.book.as_ref().map(|b| crate::model::LinkTarget::Page {
+                    book: b.fingerprint.clone(),
+                    page: pick.page,
+                }),
             };
-            let edit = pick.edit.clone();
-            self.link_pick = Some(pick);
-            if edit.is_some() {
-                self.retune_ext_note(target);
+            if let Some(target) = target {
+                // consume right away — the window would swallow a flag held
+                // for a frame, and the frame is exactly where it died before
+                let edit = pick.edit.clone();
+                self.link_pick = Some(pick);
+                if edit.is_some() {
+                    self.retune_ext_note(target);
+                } else {
+                    self.create_ext_note(target);
+                }
             } else {
-                self.create_ext_note(target);
+                // nothing valid to confirm: the picker stays open
+                self.link_pick = Some(pick);
             }
         } else if open && !cancelled {
             self.link_pick = Some(pick);
@@ -5250,6 +6173,15 @@ impl Reader {
                     }
                 }
             }
+            LinkTarget::Image { url } => {
+                // a pasted picture's origin: the browser shows where it
+                // came from (a link is a pointer, not a cage)
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            }
+            LinkTarget::WebPage { url } => {
+                // the page itself: the browser is where a link lives
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            }
             LinkTarget::Url(url) => {
                 let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
             }
@@ -5303,6 +6235,42 @@ fn stack_along_h(y_pin: f32, stack: &mut Vec<f32>, h_frac: f32) -> f32 {
 fn hash01(v: u64) -> f32 {
     let x = egui::util::hash(v);
     ((x >> 11) as f64 / (1u64 << 53) as f64) as f32
+}
+
+/// The strip's ink law, measured: keep the font at full height, break the
+/// text at its spaces into lines that fit `max`, never shrink. A single
+/// word wider than the paper takes a line of its own and lets the painter's
+/// safety net deal with the impossible tail.
+fn wrap_ink(ui: &Ui, text: &str, font: &FontId, max: f32) -> Vec<String> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let fits = |s: &str| -> bool {
+        ui.painter()
+            .layout_no_wrap(s.to_string(), font.clone(), Color32::TRANSPARENT)
+            .size()
+            .x
+            <= max
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if cur.is_empty() {
+            cur = word.to_string();
+            continue;
+        }
+        let probe = format!("{cur} {word}");
+        if fits(&probe) {
+            cur = probe;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
 }
 
 /// Nudge a 0..1 anchor fraction; wraps toward the inside at the edge, so a
@@ -6824,3 +7792,47 @@ mod strip_glide_probe {
     }
 }
 
+
+#[cfg(test)]
+mod wrap_ink_tests {
+    use super::*;
+
+    /// The strip's law: a short title stays one line; a long title wraps
+    /// into lines that all fit; a single word too wide for the paper takes
+    /// a line of its own instead of lying outside it.
+    #[test]
+    fn long_titles_wrap_at_full_height() {
+        let ctx = egui::Context::default();
+        let mut result = (0usize, 0usize, false, false);
+        let input = egui::RawInput::default();
+        let out = ctx.run_ui(input, |ui| {
+            let font = FontId::proportional(14.0);
+            let short = wrap_ink(ui, "one two", &font, 300.0);
+            let long = wrap_ink(
+                ui,
+                "the long walk home continues forever and ever",
+                &font,
+                90.0,
+            );
+            let word = wrap_ink(ui, "supercalifragilisticexpialidocious", &font, 40.0);
+            let all_fit = long.iter().chain(short.iter()).all(|l| {
+                ui.painter()
+                    .layout_no_wrap(l.clone(), font.clone(), Color32::TRANSPARENT)
+                    .size()
+                    .x
+                    <= 90.0
+            });
+            result = (short.len(), long.len(), word.len() >= 1, all_fit);
+        });
+        // the context's font-atlas texture deltas must be consumed before
+        // it drops — the same one-line omission that has been failing
+        // tests/font_smoke.rs on this machine all along
+        let mut out = out;
+        out.textures_delta.clear();
+        let (short_n, long_n, word_ok, all_fit) = result;
+        assert_eq!(short_n, 1, "a short title stays a single line");
+        assert!(long_n > 1, "a long title wraps onto extra lines");
+        assert!(word_ok, "the monster word still lands on paper");
+        assert!(all_fit, "every wrapped line fits the runway");
+    }
+}

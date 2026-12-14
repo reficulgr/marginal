@@ -254,6 +254,15 @@ pub enum LinkTarget {
     Annotation(String),
     /// A page of another book (identified by fingerprint — survives moves).
     Page { book: String, page: u32 },
+    /// A picture fetched from the web: laid on the desk like a page photo,
+    /// its bytes cached in the store (keyed by the address's hash), the
+    /// origin address kept here.
+    Image { url: String },
+    /// A web page: laid as a small 16:9 photo of its front — rendered
+    /// indirectly, from the card image (`og:image`) the site publishes for
+    /// it; pages without one wear the generic uniform. Cached by the
+    /// page's address hash, the address kept here.
+    WebPage { url: String },
     /// External resource.
     Url(String),
 }
@@ -365,6 +374,8 @@ mod link_target_json_tests {
         for target in [
             LinkTarget::Annotation("8f7b-ann-id".into()),
             LinkTarget::Page { book: "book-fp".into(), page: 12 },
+            LinkTarget::Image { url: "https://example.com/pic.png".into() },
+            LinkTarget::WebPage { url: "https://example.com/".into() },
             LinkTarget::Url("https://example.com".into()),
         ] {
             let json = serde_json::to_string(&target).expect("serialize LinkTarget");
@@ -379,6 +390,19 @@ mod link_target_json_tests {
         assert_eq!(json, r#"{"t":"annotation","v":"abc"}"#);
         let json = serde_json::to_string(&LinkTarget::Page { book: "fp".into(), page: 3 }).unwrap();
         assert_eq!(json, r#"{"t":"page","v":{"book":"fp","page":3}}"#);
+        let json = serde_json::to_string(&LinkTarget::Image {
+            url: "https://example.com/pic.png".into(),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"t":"image","v":{"url":"https://example.com/pic.png"}}"#);
+        let json = serde_json::to_string(&LinkTarget::WebPage {
+            url: "https://en.wikipedia.org/wiki/Font".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"t":"web_page","v":{"url":"https://en.wikipedia.org/wiki/Font"}}"#
+        );
     }
 }
 

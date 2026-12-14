@@ -353,6 +353,12 @@ impl Srv {
             model::LinkTarget::Url(u) => {
                 v["place"] = json!({"url": u});
             }
+            model::LinkTarget::Image { url } => {
+                v["place"] = json!({"image": url});
+            }
+            model::LinkTarget::WebPage { url } => {
+                v["place"] = json!({"web page": url});
+            }
         }
         v
     }
@@ -423,6 +429,7 @@ impl Srv {
                     "id": a.id,
                     "page": a.page,
                     "kind": a.anchor.kind(),
+                    "color": a.color,
                     "body": a.body,
                 });
                 if let Some(q) = Self::quote_of(&a.anchor) {

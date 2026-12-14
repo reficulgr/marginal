@@ -190,6 +190,10 @@ pub fn describe(target: &LinkTarget) -> String {
             let short: String = book.chars().take(8).collect();
             format!("→ p.{page} ({short}…)")
         }
+        LinkTarget::Image { url } | LinkTarget::WebPage { url } => {
+            let short: String = url.chars().take(36).collect();
+            format!("→ 🌐 {short}")
+        }
         LinkTarget::Url(u) => {
             let short: String = u.chars().take(36).collect();
             format!("→ {short}")
