@@ -149,11 +149,11 @@ pub struct Reader {
     pub zoom: f32,
 
     page_tex_cache: std::collections::HashMap<u32, PageTex>,
-    annotations: Vec<Annotation>,
+    pub(crate) annotations: Vec<Annotation>,
     /// pan offset of the whole desk (space+drag, wheel) in screen px
     pan: Vec2,
     /// book (facing pages) mode
-    facing: bool,
+    pub(crate) facing: bool,
     /// last time the page changed (for the scrub quality ladder)
     last_page_jump: Option<std::time::Instant>,
     /// while a ruler drag is active, keep rendering cheap previews
@@ -239,7 +239,7 @@ pub struct Reader {
     linked_books: std::collections::HashMap<String, Option<BookMeta>>,
     /// link notes anywhere in the library pointing INTO this book, bucketed
     /// by destination page — the material of the painted clones
-    incoming: std::collections::HashMap<u32, Vec<crate::store::IncomingExt>>,
+    pub(crate) incoming: std::collections::HashMap<u32, Vec<crate::store::IncomingExt>>,
     /// bookmark tabs stuck on the pages' top edges (frosted slip, colored tip)
     flags: Vec<Flag>,
     /// the strip's bookmark shelf, unrolled — folded back to its header
@@ -260,6 +260,8 @@ pub struct Reader {
     toast_at: f64,
     /// App-level nav request: (book_id, page) — consumed by App each frame.
     pub pending_jump: Option<(i64, u32)>,
+    /// the Paranoia wall, while it is open over this book
+    paranoia: Option<crate::paranoia::Paranoia>,
 }
 
     /// One desk marginalia seen by the margin solver.
@@ -446,6 +448,7 @@ impl Reader {
             toast_out: None,
             toast_at: 0.0,
             pending_jump: None,
+            paranoia: None,
         };
         reader.refresh_incoming();
         reader
@@ -453,7 +456,7 @@ impl Reader {
 
     /// Toolbar toggle target: the odd (right-hand) page of the spread that
     /// contains p — or p for lone pages. In single mode, p itself.
-    fn anchor_for_mode(&self, p: u32, facing: bool) -> u32 {
+    pub(crate) fn anchor_for_mode(&self, p: u32, facing: bool) -> u32 {
         let count = self.page_count.max(1);
         if !facing {
             return p.clamp(1, count);
@@ -695,7 +698,7 @@ impl Reader {
         // swap in page textures the render worker finished off-thread
         self.poll_renders(ui.ctx());
         // same for the foreign-page thumbnails behind external-page notes
-        self.poll_thumbs(ui.ctx());
+        self.poll_thumbs(ui.ctx(), 64);
         // and for the web images behind pasted-image notes
         self.poll_webimages(ui.ctx());
 
@@ -955,11 +958,49 @@ impl Reader {
         // but the strip's own contents never scroll or drag: it never
         // moves of its own accord.
         egui::CentralPanel::default().show(ui, |ui| {
-            self.canvas(ui);
-            if self.show_notes_panel {
-                self.notes_film(ui);
+            if let Some(mut wall) = self.paranoia.take() {
+                let done = wall.show(self, ui);
+                if done {
+                    // a click jumped or Esc left the room
+                    ui.ctx().request_repaint();
+                } else {
+                    self.paranoia = Some(wall);
+                }
+            } else {
+                self.canvas(ui);
+                if self.show_notes_panel {
+                    self.notes_film(ui);
+                }
             }
         });
+
+        // the wall's bell: a quiet lever in the bottom-left corner, outside
+        // the reading. The same lever opens the room and shuts it — over
+        // both the desk and the wall itself.
+        egui::Area::new(egui::Id::unique("paranoia-bell"))
+            .anchor(egui::Align2::LEFT_BOTTOM, [14.0, -14.0])
+            .show(ui.ctx(), |ui| {
+                let label = if self.paranoia.is_some() {
+                    "🕸 Paranoia ×"
+                } else {
+                    "🕸 Paranoia"
+                };
+                if ui
+                    .small_button(label)
+                    .on_hover_text(
+                        "the wall: every annotated spread with its notes, its threads \
+                         and its pointers — click a photo to open the spread",
+                    )
+                    .clicked()
+                {
+                    if self.paranoia.is_some() {
+                        self.paranoia = None;
+                    } else {
+                        let wall = crate::paranoia::Paranoia::open(self);
+                        self.paranoia = Some(wall);
+                    }
+                }
+            });
     }
 
     // ==================================================================
@@ -2222,7 +2263,7 @@ impl Reader {
 
     /// The foreign book behind a link target, resolved once and kept —
     /// None means the target's book left the library: a dead link.
-    fn linked_book(&mut self, fp: &str) -> Option<BookMeta> {
+    pub(crate) fn linked_book(&mut self, fp: &str) -> Option<BookMeta> {
         if !self.linked_books.contains_key(fp) {
             let b = crate::store::with_store(&self.store, |s| s.book_by_fingerprint(fp))
                 .ok()
@@ -2235,7 +2276,7 @@ impl Reader {
     /// The foreign page's thumbnail for the asking — rendered on a
     /// throwaway thread the first time, drawn from the cache after that.
     /// None while it is in flight, failed, or its book is a dead link.
-    fn thumb_for(&mut self, fp: &str, page: u32, quality: u32) -> Option<egui::TextureHandle> {
+    pub(crate) fn thumb_for(&mut self, fp: &str, page: u32, quality: u32) -> Option<egui::TextureHandle> {
         let key = (fp.to_string(), page, quality);
         if let Some((tex, shown)) = self.thumb_cache.get_mut(&key) {
             *shown = std::time::Instant::now();
@@ -2299,8 +2340,10 @@ impl Reader {
         self.thumb_failed_at(fp, page, quality)
     }
 
-    /// Swap finished thumbnail renders into the cache.
-    fn poll_thumbs(&mut self, ctx: &egui::Context) {
+    /// Swap finished thumbnail renders into the cache. `cap` sets how many
+    /// may live at once: the reader's link furnishing needs few; the
+    /// Paranoia wall may hold its whole case at arm's length.
+    pub(crate) fn poll_thumbs(&mut self, ctx: &egui::Context, cap: usize) {
         let mut keep = Vec::new();
         let mut answers = Vec::new();
         for rx in self.thumb_inflight.drain(..) {
@@ -2333,7 +2376,7 @@ impl Reader {
             }
         }
         // a link-heavy session fills this fast; evict least-recently shown
-        while self.thumb_cache.len() > 64 {
+        while self.thumb_cache.len() > cap {
             let Some(victim) = self
                 .thumb_cache
                 .iter()
@@ -6111,7 +6154,7 @@ impl Reader {
 
     /// One jump used everywhere: back to a page of the library by
     /// fingerprint — a flip when it is this book, a reader swap otherwise.
-    fn jump_to_source(&mut self, src_fp: &str, src_page: u32) {
+    pub(crate) fn jump_to_source(&mut self, src_fp: &str, src_page: u32) {
         if src_fp == self.book.fingerprint {
             self.go_to_page(src_page);
         } else if let Some(other) = crate::store::with_store(&self.store, |s| {

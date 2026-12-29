@@ -246,6 +246,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// The books opened most recently, freshest first — the library's
+    /// "what you've been living in" shelf. `last_opened == 0` (never
+    /// opened) stays out.
+    pub fn recent_books(&self, limit: i64) -> Result<Vec<BookMeta>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM books WHERE last_opened > 0 ORDER BY last_opened DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], Self::row_to_book)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Returns true when the database already has this path with identical
     /// size + mtime (cheap re-scan fast-path; no hashing needed).
     pub fn book_unchanged(&self, path: &str, size: i64, mtime: i64) -> Result<bool> {

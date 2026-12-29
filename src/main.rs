@@ -4,6 +4,7 @@ mod app;
 mod library;
 mod links;
 mod model;
+mod paranoia;
 mod pdf;
 mod reader;
 mod scan;

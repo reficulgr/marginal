@@ -159,8 +159,36 @@ impl Library {
                 return;
             }
 
+            // the shelf: what you have been living in — the books opened
+            // most recently, freshest first, one scrollable row above the
+            // full library
+            let recent =
+                crate::store::with_store(&self.store, |s| s.recent_books(12)).unwrap_or_default();
+            let shelf = !recent.is_empty();
+            if shelf {
+                ui.label(
+                    egui::RichText::new(
+                        format!("Recently read · {} on the shelf", recent.len()).as_str(),
+                    )
+                    .weak(),
+                );
+                ui.add_space(4.0);
+                ScrollArea::horizontal().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for book in &recent {
+                            self.tile(ui, book);
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Full library").weak());
+                ui.add_space(4.0);
+            }
+
             ScrollArea::both().show(ui, |ui| {
-                ui.add_space(8.0);
+                ui.add_space(if shelf { 2.0 } else { 8.0 });
                 ui.horizontal_wrapped(|ui| {
                     for book in &books {
                         self.tile(ui, book);
